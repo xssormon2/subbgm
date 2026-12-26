@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""subbgm: passive subdomain inventory from certificate and search data."""
+import argparse
+import concurrent.futures
+import ipaddress
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+VERSION = "1.2.0"
+LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+MAX_BYTES = 16 * 1024 * 1024
+ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com"})
+
+def domain_name(raw):
+    value = raw.strip().rstrip(".").lower()
+    try:
+        value = value.encode("idna").decode("ascii")
+    except UnicodeError:
+        raise ValueError("invalid internationalized domain") from None
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("IP addresses are not domain names")
+    if len(value) > 253 or "." not in value or not all(
+        LABEL.fullmatch(label) for label in value.split(".")
+    ):
+        raise ValueError(f"invalid DNS name: {raw!r}")
+    return value
+
+def valid_children(names, domain):
+    result = set()
+    for raw in names:
+        if not isinstance(raw, str):
+            continue
+        # A wildcard certificate does not prove that a concrete hostname exists.
+        if "*" in raw:
+            continue
+        try:
+            name = domain_name(raw)
+        except ValueError:
+            continue
+        if name.endswith("." + domain):
+            result.add(name)
+    return result
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Do not forward API credentials across redirects.
+        return None
+
+def fetch_json(url, timeout, token=None, *, expected=list, extra_headers=None):
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or parsed.netloc not in ALLOWED_PROVIDERS
+            or parsed.username is not None or parsed.password is not None):
+        raise ValueError("refusing non-provider or non-HTTPS request")
+    headers = {"User-Agent": f"subbgm/{VERSION}", "Accept": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = Request(url, headers=headers)
+    with build_opener(NoRedirect()).open(req, timeout=timeout) as response:
+        data = response.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise ValueError("response exceeded 16 MiB")
+    payload = json.loads(data)
+    if not isinstance(payload, expected):
+        raise ValueError("source returned an unexpected JSON response")
+    return payload
+
+def crtsh(domain, timeout, pages):
+    url = "https://crt.sh/?" + urlencode({"q": "%." + domain, "output": "json"})
+    entries = fetch_json(url, timeout)
+    names = set()
+    for item in entries:
+        if isinstance(item, dict) and isinstance(item.get("name_value"), str):
+            names.update(item["name_value"].splitlines())
+    return names, None
+
+def certspotter(domain, timeout, pages):
+    names, after = set(), None
+    token = os.environ.get("CERTSPOTTER_API_KEY")
+    for _ in range(pages):
+        query = {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
+        if after is not None:
+            query["after"] = after
+        url = "https://api.certspotter.com/v1/issuances?" + urlencode(query)
+        try:
+            entries = fetch_json(url, timeout, token)
+        except (HTTPError, URLError, OSError, ValueError) as exc:
+            if after is not None:
+                return names, f"partial data: {describe_error(exc)}"
+            raise
+        if not entries:
+            return names, None
+        for item in entries:
+            if isinstance(item, dict) and isinstance(item.get("dns_names"), list):
+                names.update(n for n in item["dns_names"] if isinstance(n, str))
+        last = entries[-1]
+        cursor = last.get("id") if isinstance(last, dict) else None
+        if cursor is None or str(cursor) == after:
+            return names, "pagination cursor missing or repeated"
+        after = str(cursor)
+    return names, "page limit reached; results may be incomplete"
+
+SOURCES = {"crtsh": crtsh, "certspotter": certspotter}
+
+def result_hosts(results, url_field):
+    """Only parse result URLs; never request the result pages."""
+    if not isinstance(results, list):
+        raise ValueError("unexpected search results")
+    names = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        url = result.get(url_field)
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme in ("http", "https") and parsed.hostname:
+                names.add(parsed.hostname)
+        except ValueError:
+            continue
+    return names
+
+def serp_search(engine, domain, timeout, pages):
+    key = os.environ.get("SERPAPI_KEY")
+    if not key:
+        raise ValueError(f"{engine} requires SERPAPI_KEY (see README)")
+    # One request per selected search engine and domain.
+    url = "https://serpapi.com/search.json?" + urlencode({
+        "engine": engine, "q": f"site:{domain}", "api_key": key
+    })
+    try:
+        data = fetch_json(url, timeout, expected=dict)
+    except URLError as exc:
+        if isinstance(exc, HTTPError):
+            raise
+        raise ValueError("search API network error") from None
+    if data.get("error"):
+        raise ValueError("search API returned an error; check quota and credentials")
+    return result_hosts(data.get("organic_results", []), "link"), None
+
+def brave_search(domain, timeout, pages):
+    key = os.environ.get("BRAVE_SEARCH_API_KEY")
+    if not key:
+        raise ValueError("brave requires BRAVE_SEARCH_API_KEY (see README)")
+    url = "https://api.search.brave.com/res/v1/web/search?" + urlencode({
+        "q": f"site:{domain}", "count": 20
+    })
+    data = fetch_json(url, timeout, expected=dict,
+                      extra_headers={"X-Subscription-Token": key})
+    if data.get("error"):
+        raise ValueError("Brave Search reported an error; check quota and credentials")
+    web = data.get("web", {})
+    if not isinstance(web, dict):
+        raise ValueError("unexpected Brave Search response")
+    return result_hosts(web.get("results", []), "url"), None
+
+SEARCH_ENGINES = {
+    "google": lambda d, t, p: serp_search("google", d, t, p),
+    "bing": lambda d, t, p: serp_search("bing", d, t, p),
+    "duckduckgo": lambda d, t, p: serp_search("duckduckgo", d, t, p),
+    "brave": brave_search,
+}
+
+
+def describe_error(exc):
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}" + (" (rate limited)" if exc.code == 429 else "")
+    if isinstance(exc, URLError):
+        return "network error (provider unavailable or connection failed)"
+    if isinstance(exc, OSError):
+        return "I/O error while contacting provider"
+    return str(exc)
+
+def discover(domain, sources, timeout, pages):
+    provenance = defaultdict(set)
+    warnings = []
+    succeeded = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        providers = {**SOURCES, **SEARCH_ENGINES}
+        jobs = {pool.submit(providers[source], domain, timeout, pages): source
+                for source in sources}
+        for job in concurrent.futures.as_completed(jobs):
+            source = jobs[job]
+            try:
+                names, warning = job.result()
+            except (HTTPError, URLError, OSError, ValueError) as exc:
+                warnings.append(f"{source}: {describe_error(exc)}")
+                continue
+            succeeded += 1
+            if warning:
+                warnings.append(f"{source}: {warning}")
+            for name in valid_children(names, domain):
+                provenance[name].add(source)
+    return provenance, sorted(warnings), succeeded
+
+def format_records(records, jsonl=False, show_sources=False):
+    for root, host, sources in records:
+        if jsonl:
+            yield json.dumps({"domain": root, "host": host, "sources": sorted(sources)},
+                             ensure_ascii=False)
+        elif show_sources:
+            yield f"{host}\t{','.join(sorted(sources))}"
+        else:
+            yield host
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="subbgm",
+        description=f"subbgm {VERSION} | Passive subdomain discovery for authorized domains.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+        epilog="""Examples:
+  subbgm -d example.com
+  subbgm -d example.com -f google -cs
+  subbgm -d example.com -f brave --search-only
+  subbgm -d example.com -f all -o results.txt
+  subbgm -d example.com -oJ -o results.jsonl
+  subbgm -dL domains.txt -silent
+  subbgm -ls
+
+API keys (environment variables):
+  SERPAPI_KEY            Google, Bing, DuckDuckGo
+  BRAVE_SEARCH_API_KEY   Brave
+  CERTSPOTTER_API_KEY    Optional, subject to provider limits
+
+Without -f, queries crt.sh and Cert Spotter only. Search engines
+require keys. No direct connections to target hosts are made.
+Results are candidates, not DNS-verified live hosts.
+Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
+""")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("-d", "--domain", metavar="DOMAIN", help="one authorized root domain")
+    group.add_argument("-dL", "--domain-list", type=Path, metavar="FILE", help="file of authorized domains (up to 20)")
+    p.add_argument("-s", "--sources", default=",".join(SOURCES), help="certificate sources: crtsh,certspotter (default: both)")
+    p.add_argument("-f", "--find", action="append", metavar="ENGINE",
+                   help="google,bing,duckduckgo,brave,all; repeat or comma-separate")
+    p.add_argument("--search-only", action="store_true", help="use only engines selected with -f")
+    p.add_argument("-ls", "--list-sources", action="store_true", help="list certificate sources and search engines")
+    p.add_argument("-o", "--output", type=Path, help="write results to a new file")
+    p.add_argument("-oJ", "--jsonl", action="store_true", help="JSON Lines output")
+    p.add_argument("-cs", "--show-sources", action="store_true", help="include source names next to each host")
+    p.add_argument("-silent", "--silent", action="store_true", help="hide status; errors still shown")
+    p.add_argument("--timeout", type=int, default=30, help="per-request timeout in seconds (1–120)")
+    p.add_argument("--pages", type=int, default=5, help="Cert Spotter page limit (1–20)")
+    p.add_argument("--version", action="version", version=f"subbgm {VERSION}", help="show version and exit")
+    argv = sys.argv[1:] if argv is None else argv
+    args = p.parse_args(["--help" if arg in ("—help", "–help") else arg for arg in argv])
+    if args.list_sources:
+        print("Certificate sources: " + ", ".join(SOURCES))
+        print("Search engines (-f): " + ", ".join(SEARCH_ENGINES))
+        return 0
+    if not args.domain and not args.domain_list:
+        p.error("specify -d DOMAIN or -dL FILE")
+    if not 1 <= args.timeout <= 120 or not 1 <= args.pages <= 20:
+        p.error("timeout must be 1–120; pages must be 1–20")
+    sources = tuple(dict.fromkeys(s.strip() for s in args.sources.split(",") if s.strip()))
+    if not sources or any(s not in SOURCES for s in sources):
+        p.error("choose sources from: " + ", ".join(SOURCES))
+    engines = tuple(dict.fromkeys(e.strip().lower() for value in (args.find or [])
+                                   for e in value.split(",") if e.strip()))
+    if any(e not in SEARCH_ENGINES and e != "all" for e in engines):
+        p.error("choose engines from: " + ", ".join(SEARCH_ENGINES))
+    if "all" in engines:
+        engines = tuple(SEARCH_ENGINES)
+    if args.search_only and not engines:
+        p.error("--search-only requires -f ENGINE")
+    sources = engines if args.search_only else sources + engines
+    if args.output and args.output.exists():
+        p.error("output already exists; choose a new filename")
+    try:
+        if args.domain:
+            raw = [args.domain]
+        else:
+            with args.domain_list.open("rb") as file:
+                data = file.read(65537)
+            if len(data) > 65536:
+                raise ValueError("domain-list exceeds 64 KiB")
+            raw = data.decode("utf-8-sig").splitlines()
+        roots = list(dict.fromkeys(domain_name(s) for s in raw if s.strip() and not s.lstrip().startswith("#")))
+    except (OSError, ValueError) as exc:
+        p.error(str(exc))
+    if not roots or len(roots) > 20:
+        p.error("provide 1–20 distinct domains")
+    records, all_failed, partial = [], True, False
+    merged = defaultdict(set)
+    for domain in roots:
+        if not args.silent:
+            print(f"[*] Inventory: {domain}", file=sys.stderr)
+        hits, warnings, succeeded = discover(domain, sources, args.timeout, args.pages)
+        all_failed &= succeeded == 0
+        partial |= bool(warnings)
+        for warning in warnings:
+            print(f"[!] {domain}: {warning}", file=sys.stderr)
+        for host, providers in hits.items():
+            merged[host].update(providers)
+            records.append((domain, host, providers))
+        if not args.silent:
+            print(f"[+] {domain}: {len(hits)} names from {succeeded}/{len(sources)} sources", file=sys.stderr)
+    if all_failed:
+        print("[!] All sources failed; no output written.", file=sys.stderr)
+        return 2
+    if args.jsonl:
+        records.sort(key=lambda row: (row[0], row[1]))
+    else:
+        records = [("", host, merged[host]) for host in sorted(merged)]
+    lines = list(format_records(records, args.jsonl, args.show_sources))
+    output = "\n".join(lines) + ("\n" if lines else "")
+    if args.output:
+        try:
+            with args.output.open("x", encoding="utf-8", newline="\n") as f:
+                f.write(output)
+        except OSError as exc:
+            print(f"[!] Could not save output: {exc}", file=sys.stderr)
+            return 2
+    sys.stdout.write(output)
+    return 1 if partial else 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\n[!] Interrupted", file=sys.stderr)
+        sys.exit(130)
