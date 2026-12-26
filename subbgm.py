@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 MAX_BYTES = 16 * 1024 * 1024
 ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com"})
@@ -242,6 +242,18 @@ def format_records(records, jsonl=False, show_sources=False):
         else:
             yield host
 
+def show_desert_banner(stream):
+    """Show decorative icons only on a compatible interactive terminal."""
+    if not stream.isatty():
+        return
+    artwork = "🌴  🐪  ☀️"
+    try:
+        artwork.encode(stream.encoding or "ascii")
+        print(artwork, file=stream)
+    except (UnicodeError, LookupError):
+        # Unsupported terminal encodings must not interrupt discovery.
+        return
+
 def main(argv=None):
     p = argparse.ArgumentParser(
         prog="subbgm",
@@ -283,7 +295,7 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     p.add_argument("-o", "--output", type=Path, help="write results to a new file")
     p.add_argument("-oJ", "--jsonl", action="store_true", help="JSON Lines output")
     p.add_argument("-cs", "--show-sources", action="store_true", help="include source names next to each host")
-    p.add_argument("-silent", "--silent", action="store_true", help="hide status; errors still shown")
+    p.add_argument("-silent", "--silent", action="store_true", help="hide decorative icons and status; errors still shown")
     p.add_argument("--timeout", type=int, default=30, help="per-request timeout in seconds (1–120)")
     p.add_argument("--pages", type=int, default=5, help="Cert Spotter page limit (1–20)")
     p.add_argument("--version", action="version", version=f"subbgm {VERSION}", help="show version and exit")
@@ -325,6 +337,8 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
         p.error(str(exc))
     if not roots or len(roots) > 20:
         p.error("provide 1–20 distinct domains")
+    if not args.silent:
+        show_desert_banner(sys.stderr)
     records, all_failed, partial = [], True, False
     merged = defaultdict(set)
     for domain in roots:
