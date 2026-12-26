@@ -4,7 +4,7 @@
 
 Find public subdomain records using certificate transparency logs and optional search-engine APIs, without directly connecting to the target website.
 
-**Version:** 1.2.1 | **Python:** 3.10+ | **Dependencies:** Standard library only
+**Version:** 1.2.2 | **Python:** 3.10+ | **Dependencies:** Standard library only
 
 ## Features
 
@@ -46,7 +46,7 @@ subbgm -d example.com -o results.txt
 subbgm -d example.com -oJ -o results.jsonl
 ```
 
-URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths, query strings and valid ports are ignored. Search engines require API credentials. Domain lists accept one domain or URL per line, and existing output files are not overwritten.
+URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths, query strings and valid ports are ignored. Search engines require API credentials. Domain lists accept one domain or URL per line, and existing output files are not overwritten. Desert icons (🌴 🐪 ☀️) appear only in compatible interactive terminals; `-silent` hides them.
 
 ## Commands
 
@@ -61,7 +61,7 @@ URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths,
 | `-cs` | Show sources of results |
 | `-o FILE` | Save results to a new file |
 | `-oJ` | Output JSON Lines |
-| `-silent` | Hide progress; keep warnings and errors |
+| `-silent` | Hide decorative icons and progress; keep warnings and errors |
 | `--timeout 30` | Request timeout (1–120 seconds) |
 | `--pages 5` | Cert Spotter page limit (1–20) |
 | `-h`, `--help` | Show instructions and exit codes |
@@ -104,7 +104,7 @@ Run `subbgm --help` for detailed options and exit codes.
 - API keys are not written to results. Third-party providers may observe the query and connection information; anonymity is not guaranteed.
 - Discovery is passive: no DNS resolution, port scanning or live-host verification. Results may be incomplete.
 
-**122 automated tests passed** on Python 3.10, 3.11 and 3.12. Tests use simulated responses, not live provider requests.
+**130 automated tests** for Python 3.10, 3.11 and 3.12. Tests use simulated responses, not live provider requests.
 
 ```bash
 python3 -m unittest -v
