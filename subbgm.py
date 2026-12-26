@@ -13,10 +13,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 MAX_BYTES = 16 * 1024 * 1024
-ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com"})
+ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com", "otx.alienvault.com", "urlscan.io"})
 
 def domain_name(raw):
     value = raw.strip().rstrip(".").lower()
@@ -138,7 +138,58 @@ def certspotter(domain, timeout, pages):
         after = str(cursor)
     return names, "page limit reached; results may be incomplete"
 
-SOURCES = {"crtsh": crtsh, "certspotter": certspotter}
+def optional_key_header(env_name, header_name):
+    """Build a provider-specific credential header without echoing invalid secrets."""
+    key = os.environ.get(env_name)
+    if not key:
+        return {}
+    if any(not 33 <= ord(ch) <= 126 for ch in key):
+        raise ValueError(f"{env_name} has an invalid key format")
+    return {header_name: key}
+
+def otx(domain, timeout, pages):
+    """Read historical passive DNS records, not live DNS."""
+    domain = domain_name(domain)
+    url = f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns"
+    headers = optional_key_header("OTX_API_KEY", "X-OTX-API-KEY")
+    data = fetch_json(url, timeout, expected=dict, extra_headers=headers)
+    entries = data.get("passive_dns")
+    if not isinstance(entries, list):
+        raise ValueError("OTX returned unexpected passive DNS data; check access or quota")
+    names = {item["hostname"] for item in entries
+             if isinstance(item, dict) and isinstance(item.get("hostname"), str)}
+    total = data.get("count")
+    warning = "historical results may be incomplete" if isinstance(total, int) and total > len(entries) else None
+    return names, warning
+
+def urlscan(domain, timeout, pages):
+    """Read public historical scan records only; never submit a new scan."""
+    domain = domain_name(domain)
+    query = {"q": f"(page.domain:{domain} OR task.domain:{domain}) AND task.visibility:public",
+             "size": 100, "datasource": "scans"}
+    headers = optional_key_header("URLSCAN_API_KEY", "api-key")
+    data = fetch_json("https://urlscan.io/api/v1/search?" + urlencode(query), timeout,
+                      expected=dict, extra_headers=headers)
+    entries = data.get("results")
+    if not isinstance(entries, list):
+        raise ValueError("urlscan returned unexpected search data; check access or quota")
+    names = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        task = item.get("task")
+        if isinstance(task, dict) and task.get("visibility") not in (None, "public"):
+            continue
+        for record in (item.get("page"), task):
+            if isinstance(record, dict) and isinstance(record.get("domain"), str):
+                names.add(record["domain"])
+    total = data.get("total")
+    more = bool(data.get("has_more")) or (isinstance(total, int) and total > len(entries))
+    if more or (not isinstance(total, int) and len(entries) >= 100):
+        return names, "search result limit reached; results may be incomplete"
+    return names, None
+
+SOURCES = {"crtsh": crtsh, "certspotter": certspotter, "otx": otx, "urlscan": urlscan}
 
 def result_hosts(results, url_field):
     """Only parse result URLs; never request the result pages."""
@@ -277,9 +328,13 @@ API keys (environment variables):
   SERPAPI_KEY            Google, Bing, DuckDuckGo
   BRAVE_SEARCH_API_KEY   Brave
   CERTSPOTTER_API_KEY    Optional, subject to provider limits
+  OTX_API_KEY            Optional, historical passive DNS
+  URLSCAN_API_KEY        Optional, public scan history
 
-Without -f, queries crt.sh and Cert Spotter only. Search engines
-require keys. No direct connections to target hosts are made.
+By default, queries crt.sh, Cert Spotter and urlscan public history.
+OTX is enabled by default if OTX_API_KEY is configured; select it explicitly
+with -s otx to try anonymous access. Provider access and quotas may vary.
+Optional search engines selected with -f require keys. No direct connections to target hosts are made.
 Results are candidates, not DNS-verified live hosts. No results does not
 prove the website or domain does not exist.
 Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
@@ -287,11 +342,12 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     group = p.add_mutually_exclusive_group()
     group.add_argument("-d", "--domain", metavar="DOMAIN", help="one authorized root domain or HTTP(S) URL")
     group.add_argument("-dL", "--domain-list", type=Path, metavar="FILE", help="file of authorized domains or HTTP(S) URLs (up to 20)")
-    p.add_argument("-s", "--sources", default=",".join(SOURCES), help="certificate sources: crtsh,certspotter (default: both)")
+    default_sources = tuple(name for name in SOURCES if name != "otx" or os.environ.get("OTX_API_KEY"))
+    p.add_argument("-s", "--sources", default=",".join(default_sources), help="passive sources: crtsh,certspotter,urlscan; otx (auto with key)")
     p.add_argument("-f", "--find", action="append", metavar="ENGINE",
                    help="google,bing,duckduckgo,brave,all; repeat or comma-separate")
     p.add_argument("--search-only", action="store_true", help="use only engines selected with -f")
-    p.add_argument("-ls", "--list-sources", action="store_true", help="list certificate sources and search engines")
+    p.add_argument("-ls", "--list-sources", action="store_true", help="list passive sources and search engines")
     p.add_argument("-o", "--output", type=Path, help="write results to a new file")
     p.add_argument("-oJ", "--jsonl", action="store_true", help="JSON Lines output")
     p.add_argument("-cs", "--show-sources", action="store_true", help="include source names next to each host")
@@ -302,7 +358,7 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     argv = sys.argv[1:] if argv is None else argv
     args = p.parse_args(["--help" if arg in ("—help", "–help") else arg for arg in argv])
     if args.list_sources:
-        print("Certificate sources: " + ", ".join(SOURCES))
+        print("Passive sources: " + ", ".join(SOURCES))
         print("Search engines (-f): " + ", ".join(SEARCH_ENGINES))
         return 0
     if not args.domain and not args.domain_list:
