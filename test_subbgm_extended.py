@@ -315,7 +315,7 @@ class DiscoveryTests(OfflineTest):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(s, "fetch_json", side_effect=synthetic):
             with redirect_stdout(out), redirect_stderr(err):
-                code = s.main(["-d", ROOT, "-cs", "-silent"])
+                code = s.main(["-d", ROOT, "-s", "crtsh,certspotter", "-cs", "-silent"])
         self.assertEqual(code, 0)
         self.assertEqual(out.getvalue(), HOST + "\tcertspotter,crtsh\nb.example.com\tcertspotter\n")
 
@@ -626,3 +626,146 @@ class DesertBannerTests(OfflineTest):
         self.assertEqual(code, 0)
         self.assertIn("crtsh", out)
         self.assertEqual(err, "")
+
+
+class BackupProviderTests(OfflineTest):
+    def test_otx_extracts_hostnames(self):
+        data = {"passive_dns": [{"hostname": HOST, "address": "192.0.2.1"}, {"hostname": "b.example.com"}]}
+        with patch.object(s, "fetch_json", return_value=data):
+            self.assertEqual(s.otx(ROOT, 5, 1), ({HOST, "b.example.com"}, None))
+
+    def test_otx_ignores_malformed_entries(self):
+        data = {"passive_dns": [None, {}, {"hostname": 1}, {"hostname": HOST}]}
+        with patch.object(s, "fetch_json", return_value=data):
+            self.assertEqual(s.otx(ROOT, 5, 1), ({HOST}, None))
+
+    def test_otx_empty_response(self):
+        with patch.object(s, "fetch_json", return_value={"passive_dns": [], "count": 0}):
+            self.assertEqual(s.otx(ROOT, 2, 1), (set(), None))
+
+    def test_otx_unexpected_response(self):
+        with patch.object(s, "fetch_json", return_value={"error": FAKE_KEY}):
+            with self.assertRaises(ValueError) as err:
+                s.otx(ROOT, 2, 1)
+            self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_otx_partial_count(self):
+        with patch.object(s, "fetch_json", return_value={"passive_dns": [{"hostname": HOST}], "count": 200}):
+            hits, warning = s.otx(ROOT, 2, 1)
+            self.assertEqual(hits, {HOST})
+            self.assertIn("incomplete", warning)
+
+    def test_otx_optional_key_no_leak(self):
+        with patch.dict(s.os.environ, {"OTX_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"passive_dns": []}) as fetch:
+                s.otx(ROOT, 4, 1)
+                args, kwargs = fetch.call_args
+                self.assertEqual(args, ("https://otx.alienvault.com/api/v1/indicators/domain/example.com/passive_dns", 4))
+                self.assertEqual(kwargs["extra_headers"], {"X-OTX-API-KEY": FAKE_KEY})
+                self.assertNotIn(FAKE_KEY, args[0])
+
+    def test_otx_anonymous(self):
+        with patch.dict(s.os.environ, {}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"passive_dns": []}) as fetch:
+                s.otx(ROOT, 2, 1)
+                self.assertEqual(fetch.call_args.kwargs["extra_headers"], {})
+
+    def test_urlscan_page_and_task_domains(self):
+        data = {"results": [{"page": {"domain": HOST}, "task": {"domain": "b.example.com", "visibility": "public"}}], "total": 1}
+        with patch.object(s, "fetch_json", return_value=data):
+            self.assertEqual(s.urlscan(ROOT, 5, 1), ({HOST, "b.example.com"}, None))
+
+    def test_urlscan_public_only(self):
+        data = {"results": [{"task": {"domain": HOST, "visibility": "private"}},
+                            {"task": {"domain": "b.example.com", "visibility": "unlisted"}},
+                            {"page": {"domain": "c.example.com"}, "task": {"visibility": "public"}}]}
+        with patch.object(s, "fetch_json", return_value=data):
+            self.assertEqual(s.urlscan(ROOT, 5, 1), ({"c.example.com"}, None))
+
+    def test_urlscan_request_is_read_only_and_bounded(self):
+        with patch.dict(s.os.environ, {}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"results": [], "total": 0}) as fetch:
+                self.assertEqual(s.urlscan(ROOT, 4, 5), (set(), None))
+                fetch.assert_called_once()
+                args, kwargs = fetch.call_args
+                parsed = urlsplit(args[0])
+                self.assertEqual((parsed.scheme, parsed.netloc, parsed.path), ("https", "urlscan.io", "/api/v1/search"))
+                self.assertEqual(parse_qs(parsed.query), {"q": ["(page.domain:example.com OR task.domain:example.com) AND task.visibility:public"], "size": ["100"], "datasource": ["scans"]})
+                self.assertEqual(kwargs["extra_headers"], {})
+
+    def test_urlscan_optional_token(self):
+        with patch.dict(s.os.environ, {"URLSCAN_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"results": []}) as fetch:
+                s.urlscan(ROOT, 2, 1)
+                self.assertEqual(fetch.call_args.kwargs["extra_headers"], {"api-key": FAKE_KEY})
+                self.assertNotIn(FAKE_KEY, fetch.call_args.args[0])
+
+    def test_urlscan_malformed_entries(self):
+        data = {"results": [None, {"page": 1, "task": []}, {"page": {"domain": 1}}, {"page": {"domain": HOST}}]}
+        with patch.object(s, "fetch_json", return_value=data):
+            self.assertEqual(s.urlscan(ROOT, 2, 1), ({HOST}, None))
+
+    def test_urlscan_unexpected_response(self):
+        with patch.object(s, "fetch_json", return_value={"error": FAKE_KEY}):
+            with self.assertRaises(ValueError) as err:
+                s.urlscan(ROOT, 2, 1)
+            self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_urlscan_truncated(self):
+        with patch.object(s, "fetch_json", return_value={"results": [{"page": {"domain": HOST}}], "total": 200}):
+            hits, warning = s.urlscan(ROOT, 2, 1)
+            self.assertEqual(hits, {HOST})
+            self.assertIn("limit reached", warning)
+
+    def test_invalid_key_redacted_before_request(self):
+        with patch.dict(s.os.environ, {"OTX_API_KEY": FAKE_KEY + "\n"}, clear=True):
+            with patch.object(s, "fetch_json") as fetch:
+                with self.assertRaises(ValueError) as err:
+                    s.otx(ROOT, 2, 1)
+                self.assertNotIn(FAKE_KEY, str(err.exception))
+                fetch.assert_not_called()
+
+    def test_new_sources_in_default_set(self):
+        with patch.dict(s.os.environ, {}, clear=True):
+            code, _, _, discover = self.cli(["-d", ROOT])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "urlscan"))
+
+    def test_otx_automatically_enabled_with_key(self):
+        with patch.dict(s.os.environ, {"OTX_API_KEY": FAKE_KEY}, clear=True):
+            code, _, _, discover = self.cli(["-d", ROOT])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "otx", "urlscan"))
+
+    def test_otx_explicit_selection_without_key(self):
+        with patch.dict(s.os.environ, {}, clear=True):
+            code, _, _, discover = self.cli(["-d", ROOT, "-s", "otx"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], ("otx",))
+
+    def test_transport_allowlist_new_endpoints(self):
+        for url in ("https://otx.alienvault.com/api/v1/indicators/domain/example.com/passive_dns", "https://urlscan.io/api/v1/search"):
+            with self.subTest(url=url), patch.object(s, "build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"{}"
+                self.assertEqual(s.fetch_json(url, 1, expected=dict), {})
+                self.assertEqual(opener.return_value.open.call_args.args[0].get_method(), "GET")
+
+    def test_fallback_end_to_end_with_scope_and_dedup(self):
+        def response(url, *_args, **_kwargs):
+            host = urlsplit(url).hostname
+            if host == "crt.sh":
+                raise HTTPError(url, 502, "unavailable", None, None)
+            if host == "api.certspotter.com":
+                return []
+            if host == "otx.alienvault.com":
+                return {"passive_dns": [{"hostname": HOST}, {"hostname": "external.test"}]}
+            if host == "urlscan.io":
+                return {"results": [{"page": {"domain": HOST}}, {"page": {"domain": "b.example.com"}}, {"page": {"domain": "a.example.com.evil.test"}}]}
+            self.fail("Unexpected provider")
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(s, "fetch_json", side_effect=response):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = s.main(["-d", ROOT, "-s", "crtsh,certspotter,otx,urlscan", "-cs", "-silent"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), HOST + "\totx,urlscan\nb.example.com\turlscan\n")
+        self.assertIn("HTTP 502", err.getvalue())
