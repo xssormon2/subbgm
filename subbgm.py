@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 MAX_BYTES = 16 * 1024 * 1024
 ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com"})
@@ -35,6 +35,32 @@ def domain_name(raw):
     ):
         raise ValueError(f"invalid DNS name: {raw!r}")
     return value
+
+def input_domain(raw):
+    """Accept a bare domain or HTTP(S) URL; only return the validated hostname."""
+    value = raw.strip()
+    # Avoid ambiguity from URL parsers that silently remove control characters.
+    if not value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value) or "\\" in value:
+        raise ValueError("invalid domain or URL; use example.com or https://example.com")
+    try:
+        has_scheme = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value)
+        parsed = urlsplit(value if has_scheme else "//" + value)
+        if parsed.scheme.lower() not in ("", "http", "https"):
+            raise ValueError
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError
+        # Validate a supplied port, even though passive discovery ignores it.
+        if parsed.netloc.endswith(":"):
+            raise ValueError
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError
+    except ValueError:
+        # Never echo a full URL that may contain sensitive credentials or query data.
+        raise ValueError("invalid domain or HTTP(S) URL; use example.com or https://example.com, without credentials") from None
+    try:
+        return domain_name(parsed.hostname)
+    except ValueError:
+        raise ValueError("invalid hostname; enter a valid domain such as example.com (not an IP address)") from None
 
 def valid_children(names, domain):
     result = set()
@@ -224,12 +250,16 @@ def main(argv=None):
         allow_abbrev=False,
         epilog="""Examples:
   subbgm -d example.com
+  subbgm -d https://example.com/path
   subbgm -d example.com -f google -cs
   subbgm -d example.com -f brave --search-only
   subbgm -d example.com -f all -o results.txt
   subbgm -d example.com -oJ -o results.jsonl
   subbgm -dL domains.txt -silent
   subbgm -ls
+
+The -d and -dL inputs accept a domain or HTTP(S) URL; only the hostname
+is used for passive discovery (no requests to the input URL).
 
 API keys (environment variables):
   SERPAPI_KEY            Google, Bing, DuckDuckGo
@@ -238,12 +268,13 @@ API keys (environment variables):
 
 Without -f, queries crt.sh and Cert Spotter only. Search engines
 require keys. No direct connections to target hosts are made.
-Results are candidates, not DNS-verified live hosts.
+Results are candidates, not DNS-verified live hosts. No results does not
+prove the website or domain does not exist.
 Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
 """)
     group = p.add_mutually_exclusive_group()
-    group.add_argument("-d", "--domain", metavar="DOMAIN", help="one authorized root domain")
-    group.add_argument("-dL", "--domain-list", type=Path, metavar="FILE", help="file of authorized domains (up to 20)")
+    group.add_argument("-d", "--domain", metavar="DOMAIN", help="one authorized root domain or HTTP(S) URL")
+    group.add_argument("-dL", "--domain-list", type=Path, metavar="FILE", help="file of authorized domains or HTTP(S) URLs (up to 20)")
     p.add_argument("-s", "--sources", default=",".join(SOURCES), help="certificate sources: crtsh,certspotter (default: both)")
     p.add_argument("-f", "--find", action="append", metavar="ENGINE",
                    help="google,bing,duckduckgo,brave,all; repeat or comma-separate")
@@ -289,7 +320,7 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
             if len(data) > 65536:
                 raise ValueError("domain-list exceeds 64 KiB")
             raw = data.decode("utf-8-sig").splitlines()
-        roots = list(dict.fromkeys(domain_name(s) for s in raw if s.strip() and not s.lstrip().startswith("#")))
+        roots = list(dict.fromkeys(input_domain(s) for s in raw if s.strip() and not s.lstrip().startswith("#")))
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     if not roots or len(roots) > 20:
@@ -307,6 +338,13 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
         for host, providers in hits.items():
             merged[host].update(providers)
             records.append((domain, host, providers))
+        if succeeded == 0:
+            print(f"[!] {domain}: could not check domain; all selected sources failed. Check connectivity or provider credentials.", file=sys.stderr)
+        elif not hits:
+            if warnings:
+                print(f"[!] {domain}: no subdomains returned by available sources; results may be incomplete. Check domain spelling and try again.", file=sys.stderr)
+            elif not args.silent:
+                print(f"[i] {domain}: no subdomains found. Check domain spelling; this does not prove the domain does not exist.", file=sys.stderr)
         if not args.silent:
             print(f"[+] {domain}: {len(hits)} names from {succeeded}/{len(sources)} sources", file=sys.stderr)
     if all_failed:
