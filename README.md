@@ -1,212 +1,115 @@
 # subbgm
 
-**Passive subdomain discovery for security researchers and authorized assessments.**
+**Lightweight CLI for passive subdomain discovery.**
 
-subbgm is a lightweight Python command-line tool that collects public subdomain records from certificate transparency logs and optional search-engine APIs. It normalizes, filters and deduplicates results without directly connecting to the target website.
+Find public subdomain records using certificate transparency logs and optional search-engine APIs, without directly connecting to the target website.
 
-**Version:** 1.2.1 · **Python:** 3.10+ · **Dependencies:** Python standard library only
-
-[Installation](#installation) · [Quick start](#quick-start) · [Commands](#command-reference) · [Search engines](#search-engines) · [Troubleshooting](#troubleshooting) · [Arabic guide](#الدليل-العربي)
+**Version:** 1.2.1 | **Python:** 3.10+ | **Dependencies:** Standard library only
 
 ## Features
 
 - Discover subdomains using crt.sh and Cert Spotter.
-- Select Google, Bing, DuckDuckGo or Brave Search with the `-f` option and the appropriate API credentials.
-- Accept a domain with or without `http://` or `https://`.
-- Process a single domain or a list of up to 20 distinct domains.
-- Filter out unrelated domains, wildcard entries and duplicate results.
-- Export plain text or JSON Lines, optionally including the source of each result.
-- Continue returning available results when an individual provider fails.
-
-Use the tool only for domains you own or have permission to assess.
+- Select Google, Bing, DuckDuckGo or Brave Search.
+- Accept domains with or without HTTP/HTTPS.
+- Filter unrelated domains, wildcard entries and duplicates.
+- Process domain lists and export text or JSON Lines.
 
 ## Installation
 
-### Kali Linux / Debian / Ubuntu
-
-Install Python and Git, then clone the repository:
+On Kali Linux, Debian or Ubuntu:
 
 ```bash
 sudo apt update
 sudo apt install -y git python3
-
 git clone https://github.com/xssormon2/subbgm.git
 cd subbgm
-python3 subbgm.py --help
+python3 subbgm.py -h
 ```
 
-### Run from anywhere (optional)
+Optional: install the command globally:
 
 ```bash
 sudo install -m 0755 subbgm.py /usr/local/bin/subbgm
 subbgm --help
-subbgm --version
 ```
 
-Root privileges are not needed to run the tool. If you skip installation, replace `subbgm` in the examples with `python3 subbgm.py`. On Windows, use `py subbgm.py`. Internet access is required for discovery.
+No root access is required to run the tool. Without global installation, replace `subbgm` with `python3 subbgm.py` in the examples; on Windows, use `py subbgm.py`. To update, run `git pull` inside the cloned repository and repeat the optional global installation if applicable.
 
-### Update to the latest version
-
-From the cloned repository:
-
-```bash
-git pull
-```
-
-If you installed the command globally, repeat the optional install command.
-
-## Quick start
-
-**Discover subdomains using certificate transparency sources:**
+## Usage
 
 ```bash
 subbgm -d example.com
-```
-
-The following inputs are also accepted:
-
-```bash
-subbgm -d http://example.com
-subbgm -d https://example.com/path
-```
-
-Only the hostname is used. Paths, query strings, fragments and valid ports are ignored. URLs containing credentials, unsupported protocols or invalid hosts are rejected.
-
-**Choose a search engine (requires its API key):**
-
-```bash
+subbgm -d https://example.com -cs
 subbgm -d example.com -f google
-subbgm -d example.com -f bing --search-only
-```
-
-**View sources and export results:**
-
-```bash
-subbgm -d example.com -cs
+subbgm -dL domains.txt -silent
 subbgm -d example.com -o results.txt
 subbgm -d example.com -oJ -o results.jsonl
 ```
 
-**Process multiple domains:**
+URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths, query strings and valid ports are ignored. Search engines require API credentials. Domain lists accept one domain or URL per line, and existing output files are not overwritten.
 
-```bash
-subbgm -dL domains.txt -silent
-```
-
-Put one domain or HTTP(S) URL per line in `domains.txt`. Blank lines and comment lines beginning with `#` are ignored. Output files must not already exist.
-
-## Command reference
+## Commands
 
 | Option | Description |
 | --- | --- |
-| `-d DOMAIN` | Discover subdomains of one domain or HTTP(S) URL |
-| `-dL FILE` | Read up to 20 distinct domains or URLs from a file |
-| `-s crtsh,certspotter` | Select certificate transparency sources |
+| `-d DOMAIN` | Discover subdomains of a domain or URL |
+| `-dL FILE` | Read up to 20 distinct domains or URLs |
+| `-s crtsh,certspotter` | Select certificate sources |
 | `-f ENGINE` | Select Google, Bing, DuckDuckGo, Brave or `all` |
-| `--search-only` | Use only search engines selected with `-f` |
-| `-ls` | List available sources and search engines |
-| `-cs` | Show the source of each result |
+| `--search-only` | Use only selected search engines |
+| `-ls` | List available sources |
+| `-cs` | Show sources of results |
 | `-o FILE` | Save results to a new file |
 | `-oJ` | Output JSON Lines |
-| `-silent` | Hide progress; warnings and errors remain visible |
-| `--timeout 30` | Set the per-request timeout (1–120 seconds) |
-| `--pages 5` | Limit Cert Spotter pagination (1–20 pages) |
-| `-h`, `--help` | Show all options and examples |
+| `-silent` | Hide progress; keep warnings and errors |
+| `--timeout 30` | Request timeout (1–120 seconds) |
+| `--pages 5` | Cert Spotter page limit (1–20) |
+| `-h`, `--help` | Show instructions and exit codes |
 | `--version` | Show the current version |
 
-## Search engines
+## Search engines and API keys
 
-Certificate transparency sources are enabled by default. Search engines are optional and require the corresponding API key.
-
-| Provider | Environment variable |
+| Source | Environment variable |
 | --- | --- |
 | [crt.sh](https://crt.sh/) | None |
 | [Cert Spotter](https://sslmate.com/help/reference/ct_search_api_v1) | `CERTSPOTTER_API_KEY` (optional) |
 | Google, Bing, DuckDuckGo via [SerpApi](https://serpapi.com/) | `SERPAPI_KEY` |
 | [Brave Search](https://api-dashboard.search.brave.com/documentation/services/web-search) | `BRAVE_SEARCH_API_KEY` |
 
-Select one or more engines:
+Set a temporary key using a masked Bash prompt:
 
 ```bash
-subbgm -d example.com -f duckduckgo
-subbgm -d example.com -f brave
-subbgm -d example.com -f google,brave -cs
-subbgm -d example.com -f all
-```
-
-Use a masked prompt to enter a temporary API key in Bash without putting the secret in your command history:
-
-```bash
-bash
 read -rs -p "SerpApi key: " SERPAPI_KEY; echo
 export SERPAPI_KEY
 subbgm -d example.com -f google --search-only
 unset SERPAPI_KEY
 ```
 
-Use the corresponding environment variable for Brave or Cert Spotter. Check provider terms, quotas and pricing. Never commit API keys or store them in domain lists or result files.
+Use the corresponding variable for other providers. Never commit API keys. Check provider terms, quotas and pricing.
 
 ## Troubleshooting
 
-| Message | Meaning / suggested action |
+| Message | Action |
 | --- | --- |
-| `invalid hostname` or `invalid domain or HTTP(S) URL` | Verify the input format and spelling |
-| `no subdomains found` | Search completed with zero matching records; verify the spelling or try other sources |
-| `no subdomains returned by available sources` | Some sources reported warnings; results may be incomplete |
-| `all selected sources failed` | Check internet connectivity, provider availability, quotas and API credentials |
-| `HTTP 429 (rate limited)` | A provider has limited requests; check its quota and retry later |
-| `output already exists` | Choose a different filename; existing files are never overwritten |
+| Invalid hostname or URL | Check the format and spelling |
+| No subdomains found | Check spelling or try another source; zero results do not prove a domain is nonexistent |
+| Source failed / HTTP 429 | Check connectivity, API credentials or provider quota |
+| Output already exists | Choose a new filename |
 
-A valid-looking but misspelled domain cannot always be identified by passive discovery. Zero results do not prove the domain or website is nonexistent.
+Run `subbgm --help` for detailed options and exit codes.
 
-### Exit codes
+## Security and testing
 
-| Code | Meaning |
-| --- | --- |
-| `0` | Successful search, including zero matches |
-| `1` | Partial results or provider warning |
-| `2` | Invalid arguments, all sources failed or output error |
-| `130` | Interrupted by the user |
+- Fixed HTTPS providers, blocked redirects and no direct requests to discovered hosts. Use only authorized domains.
+- API keys are not written to results. Third-party providers may observe the query and connection information; anonymity is not guaranteed.
+- Discovery is passive: no DNS resolution, port scanning or live-host verification. Results may be incomplete.
 
-Status messages and warnings go to standard error so result files and piped output remain clean.
-
-## Security and privacy
-
-- Requests use fixed HTTPS provider endpoints; redirects are blocked.
-- API keys are read from environment variables and are not included in result files.
-- Domain names are normalized, matched to the requested scope and deduplicated.
-- Input size, response size, request timeouts and pagination are limited.
-- Queries are sent to selected third-party providers, which may observe domain names and connection information. Avoid submitting confidential targets without permission.
-- The tool does not perform DNS resolution, port scanning, exploitation or direct requests to discovered hosts.
-
-Results are public-record candidates, not verified live hosts. Discovery may be incomplete; the tool does not guarantee anonymity or website availability.
-
-## Testing
+**122 automated tests passed** on Python 3.10, 3.11 and 3.12. Tests use simulated responses, not live provider requests.
 
 ```bash
 python3 -m unittest -v
-python3 subbgm.py --help
 ```
 
-The suite contains **122 automated tests** for URL input, domain scope, provider response handling, HTTPS restrictions, credential redaction, pagination, error messages, CLI options and output safety.
+## بالعربي
 
-GitHub Actions runs the suite on Python 3.10, 3.11 and 3.12. Tests use synthetic responses and dummy credentials; they do not verify live provider availability or guarantee complete discovery.
-
-## الدليل العربي
-
-**subbgm** أداة سطر أوامر لحصر النطاقات الفرعية عبر السجلات العامة للشهادات ومحركات البحث، دون الاتصال المباشر بالموقع المستهدف.
-
-- تدعم كتابة النطاق مع أو بدون `http://` و`https://`.
-- تدعم اختيار Google وBing وDuckDuckGo وBrave باستخدام `-f` ومفتاح API المناسب.
-- تحفظ النتائج في ملفات نصية أو JSON Lines، وتوضح أخطاء الإدخال والبحث.
-
-لتثبيتها على كالي، اتبع قسم [Installation](#installation). بعد التثبيت:
-
-```bash
-subbgm -h
-subbgm -d example.com
-subbgm -d https://example.com -cs
-subbgm -d example.com -o results.txt
-```
-
-عدم العثور على نطاقات فرعية لا يعني أن الموقع غير موجود. استخدم الأداة فقط على النطاقات المصرح لك بتقييمها، ولا تحفظ مفاتيح API داخل المشروع.
+أداة لحصر النطاقات الفرعية من المصادر العامة ومحركات البحث. للتثبيت اتبع قسم Installation، ثم استخدم `subbgm -h` لعرض الأوامر و`subbgm -d example.com` للبدء. استخدمها فقط على النطاقات المصرح لك بتقييمها.
