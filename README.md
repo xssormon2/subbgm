@@ -56,12 +56,11 @@ subbgm -d example.com --import-results tool.txt
 
 OTX is enabled with an optional `OTX_API_KEY`. Google, Bing and DuckDuckGo require `SERPAPI_KEY`; Brave requires `BRAVE_SEARCH_API_KEY`. Provider quotas and availability vary. Use `--free` to ignore configured keys.
 
-## Safety and testing
+## Safety
 
 - Use only authorized domains. Search providers may observe queries and connection information; anonymity is not guaranteed.
 - No DNS resolution, port scanning, or direct requests to target hosts. Results are candidates, not verified live hosts.
 - Existing output files are not overwritten. Errors and partial results are reported separately; check `--help` for exit codes.
-- **168 automated tests passed** on Python 3.10, 3.11 and 3.12. Run `python3 -m unittest -v` to test with simulated responses.
 
 ## بالعربي
 
