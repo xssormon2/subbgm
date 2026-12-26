@@ -2,13 +2,13 @@
 
 **Lightweight CLI for passive subdomain discovery.**
 
-Find public subdomain records using certificate transparency logs and optional search-engine APIs, without directly connecting to the target website.
+Find public subdomain records using certificate transparency logs, historical DNS and public scan records, plus optional search-engine APIs, without directly connecting to the target website.
 
-**Version:** 1.2.2 | **Python:** 3.10+ | **Dependencies:** Standard library only
+**Version:** 1.3.0 | **Python:** 3.10+ | **Dependencies:** Standard library only
 
 ## Features
 
-- Discover subdomains using crt.sh and Cert Spotter.
+- Use crt.sh, Cert Spotter and urlscan public history by default, plus optional OTX passive DNS.
 - Select Google, Bing, DuckDuckGo or Brave Search.
 - Accept domains with or without HTTP/HTTPS.
 - Filter unrelated domains, wildcard entries and duplicates.
@@ -41,6 +41,7 @@ No root access is required to run the tool. Without global installation, replace
 subbgm -d example.com
 subbgm -d https://example.com -cs
 subbgm -d example.com -f google
+subbgm -d example.com -s urlscan -cs
 subbgm -dL domains.txt -silent
 subbgm -d example.com -o results.txt
 subbgm -d example.com -oJ -o results.jsonl
@@ -54,7 +55,7 @@ URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths,
 | --- | --- |
 | `-d DOMAIN` | Discover subdomains of a domain or URL |
 | `-dL FILE` | Read up to 20 distinct domains or URLs |
-| `-s crtsh,certspotter` | Select certificate sources |
+| `-s crtsh,certspotter,otx,urlscan` | Select passive sources (OTX auto-enabled with key) |
 | `-f ENGINE` | Select Google, Bing, DuckDuckGo, Brave or `all` |
 | `--search-only` | Use only selected search engines |
 | `-ls` | List available sources |
@@ -67,12 +68,16 @@ URLs are normalized to their hostname. HTTP and HTTPS are both supported; paths,
 | `-h`, `--help` | Show instructions and exit codes |
 | `--version` | Show the current version |
 
-## Search engines and API keys
+## Sources and API keys
+
+crt.sh, Cert Spotter and urlscan are enabled by default. OTX is added automatically when `OTX_API_KEY` is configured; use `-s otx` to try anonymous access, which may be denied. All sources depend on provider availability and quotas.
 
 | Source | Environment variable |
 | --- | --- |
 | [crt.sh](https://crt.sh/) | None |
 | [Cert Spotter](https://sslmate.com/help/reference/ct_search_api_v1) | `CERTSPOTTER_API_KEY` (optional) |
+| [OTX passive DNS](https://otx.alienvault.com/assets/static/external_api.html) | `OTX_API_KEY` (optional) |
+| [urlscan public history](https://docs.urlscan.io/apis/urlscan-openapi/search) | `URLSCAN_API_KEY` (optional) |
 | Google, Bing, DuckDuckGo via [SerpApi](https://serpapi.com/) | `SERPAPI_KEY` |
 | [Brave Search](https://api-dashboard.search.brave.com/documentation/services/web-search) | `BRAVE_SEARCH_API_KEY` |
 
@@ -85,7 +90,7 @@ subbgm -d example.com -f google --search-only
 unset SERPAPI_KEY
 ```
 
-Use the corresponding variable for other providers. Never commit API keys. Check provider terms, quotas and pricing.
+Use the corresponding variable for other providers. Never commit API keys. Check provider terms, quotas and pricing. urlscan searches only existing public records (up to 100 per domain); it never submits a scan.
 
 ## Troubleshooting
 
@@ -104,7 +109,7 @@ Run `subbgm --help` for detailed options and exit codes.
 - API keys are not written to results. Third-party providers may observe the query and connection information; anonymity is not guaranteed.
 - Discovery is passive: no DNS resolution, port scanning or live-host verification. Results may be incomplete.
 
-**130 automated tests** for Python 3.10, 3.11 and 3.12. Tests use simulated responses, not live provider requests.
+**150 automated tests** for Python 3.10, 3.11 and 3.12. Tests use simulated responses, not live provider requests.
 
 ```bash
 python3 -m unittest -v
