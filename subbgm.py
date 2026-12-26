@@ -13,10 +13,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 MAX_BYTES = 16 * 1024 * 1024
-ALLOWED_PROVIDERS = frozenset({"crt.sh", "api.certspotter.com", "serpapi.com", "api.search.brave.com", "otx.alienvault.com", "urlscan.io"})
+ALLOWED_PROVIDERS = frozenset({"api.certspotter.com", "serpapi.com", "api.search.brave.com", "otx.alienvault.com", "urlscan.io", "api.subdomain.center", "api.hackertarget.com"})
 
 def domain_name(raw):
     value = raw.strip().rstrip(".").lower()
@@ -83,12 +83,12 @@ class NoRedirect(HTTPRedirectHandler):
         # Do not forward API credentials across redirects.
         return None
 
-def fetch_json(url, timeout, token=None, *, expected=list, extra_headers=None):
+def fetch_bytes(url, timeout, token=None, *, extra_headers=None, accept="application/json"):
     parsed = urlsplit(url)
     if (parsed.scheme != "https" or parsed.netloc not in ALLOWED_PROVIDERS
             or parsed.username is not None or parsed.password is not None):
         raise ValueError("refusing non-provider or non-HTTPS request")
-    headers = {"User-Agent": f"subbgm/{VERSION}", "Accept": "application/json"}
+    headers = {"User-Agent": f"subbgm/{VERSION}", "Accept": accept}
     if extra_headers:
         headers.update(extra_headers)
     if token:
@@ -98,23 +98,54 @@ def fetch_json(url, timeout, token=None, *, expected=list, extra_headers=None):
         data = response.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError("response exceeded 16 MiB")
-    payload = json.loads(data)
+    return data
+
+def fetch_json(url, timeout, token=None, *, expected=list, extra_headers=None):
+    payload = json.loads(fetch_bytes(url, timeout, token, extra_headers=extra_headers))
     if not isinstance(payload, expected):
         raise ValueError("source returned an unexpected JSON response")
     return payload
 
-def crtsh(domain, timeout, pages):
-    url = "https://crt.sh/?" + urlencode({"q": "%." + domain, "output": "json"})
+def subdomaincenter(domain, timeout, pages):
+    """Query the indexed hostname database; no active crawl or API key."""
+    url = "https://api.subdomain.center/?" + urlencode({"domain": domain_name(domain)})
     entries = fetch_json(url, timeout)
-    names = set()
-    for item in entries:
-        if isinstance(item, dict) and isinstance(item.get("name_value"), str):
-            names.update(item["name_value"].splitlines())
-    return names, None
+    names = {item for item in entries if isinstance(item, str)}
+    warning = "free result limit reached; results may be incomplete" if len(entries) >= 500 else None
+    return names, warning
 
-def certspotter(domain, timeout, pages):
+def hackertarget(domain, timeout, pages):
+    """Query stored forward DNS data without resolving returned hosts."""
+    url = "https://api.hackertarget.com/hostsearch/?" + urlencode({"q": domain_name(domain)})
+    data = fetch_bytes(url, timeout, accept="text/plain")
+    try:
+        body = data.decode("utf-8").strip()
+    except UnicodeError:
+        raise ValueError("HackerTarget returned an invalid response") from None
+    if not body or body.lower() in ("no dns a records found", "no records found"):
+        return set(), None
+    rows = body.splitlines()
+    names = set()
+    for row in rows:
+        fields = row.split(",")
+        if len(fields) != 2:
+            continue
+        name, address = (field.strip() for field in fields)
+        try:
+            ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        names.add(name)
+    if not names:
+        if "limit" in body.lower() or "count exceeded" in body.lower() or "rate" in body.lower():
+            raise ValueError("HackerTarget free quota exceeded; try later")
+        raise ValueError("HackerTarget returned an unexpected response; check service access")
+    warning = "free result limit reached; results may be incomplete" if len(rows) >= 50 else None
+    return names, warning
+
+def certspotter(domain, timeout, pages, *, use_key=True):
     names, after = set(), None
-    token = os.environ.get("CERTSPOTTER_API_KEY")
+    token = os.environ.get("CERTSPOTTER_API_KEY") if use_key else None
     for _ in range(pages):
         query = {"domain": domain, "include_subdomains": "true", "expand": "dns_names"}
         if after is not None:
@@ -162,12 +193,12 @@ def otx(domain, timeout, pages):
     warning = "historical results may be incomplete" if isinstance(total, int) and total > len(entries) else None
     return names, warning
 
-def urlscan(domain, timeout, pages):
+def urlscan(domain, timeout, pages, *, use_key=True):
     """Read public historical scan records only; never submit a new scan."""
     domain = domain_name(domain)
     query = {"q": f"(page.domain:{domain} OR task.domain:{domain}) AND task.visibility:public",
              "size": 100, "datasource": "scans"}
-    headers = optional_key_header("URLSCAN_API_KEY", "api-key")
+    headers = optional_key_header("URLSCAN_API_KEY", "api-key") if use_key else {}
     data = fetch_json("https://urlscan.io/api/v1/search?" + urlencode(query), timeout,
                       expected=dict, extra_headers=headers)
     entries = data.get("results")
@@ -189,7 +220,8 @@ def urlscan(domain, timeout, pages):
         return names, "search result limit reached; results may be incomplete"
     return names, None
 
-SOURCES = {"crtsh": crtsh, "certspotter": certspotter, "otx": otx, "urlscan": urlscan}
+SOURCES = {"subdomaincenter": subdomaincenter, "certspotter": certspotter, "otx": otx, "urlscan": urlscan, "hackertarget": hackertarget}
+FREE_SOURCES = tuple(name for name in SOURCES if name != "otx")
 
 def result_hosts(results, url_field):
     """Only parse result URLs; never request the result pages."""
@@ -261,12 +293,17 @@ def describe_error(exc):
         return "I/O error while contacting provider"
     return str(exc)
 
-def discover(domain, sources, timeout, pages):
+def discover(domain, sources, timeout, pages, *, anonymous=False):
     provenance = defaultdict(set)
     warnings = []
     succeeded = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(sources)) as pool:
         providers = {**SOURCES, **SEARCH_ENGINES}
+        if anonymous:
+            if any(source not in FREE_SOURCES for source in sources):
+                raise ValueError("free mode supports only keyless sources")
+            providers["certspotter"] = lambda d, t, p: certspotter(d, t, p, use_key=False)
+            providers["urlscan"] = lambda d, t, p: urlscan(d, t, p, use_key=False)
         jobs = {pool.submit(providers[source], domain, timeout, pages): source
                 for source in sources}
         for job in concurrent.futures.as_completed(jobs):
@@ -331,7 +368,9 @@ API keys (environment variables):
   OTX_API_KEY            Optional, historical passive DNS
   URLSCAN_API_KEY        Optional, public scan history
 
-By default, queries crt.sh, Cert Spotter and urlscan public history.
+By default, queries Subdomain Center, Cert Spotter, urlscan and HackerTarget.
+Use --free to ignore configured API keys and --import-results FILE to merge
+plain-text hostnames from other tools without executing them.
 OTX is enabled by default if OTX_API_KEY is configured; select it explicitly
 with -s otx to try anonymous access. Provider access and quotas may vary.
 Optional search engines selected with -f require keys. No direct connections to target hosts are made.
@@ -343,7 +382,9 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     group.add_argument("-d", "--domain", metavar="DOMAIN", help="one authorized root domain or HTTP(S) URL")
     group.add_argument("-dL", "--domain-list", type=Path, metavar="FILE", help="file of authorized domains or HTTP(S) URLs (up to 20)")
     default_sources = tuple(name for name in SOURCES if name != "otx" or os.environ.get("OTX_API_KEY"))
-    p.add_argument("-s", "--sources", default=",".join(default_sources), help="passive sources: crtsh,certspotter,urlscan; otx (auto with key)")
+    p.add_argument("-s", "--sources", default=None, help="passive sources: subdomaincenter,certspotter,urlscan,hackertarget,otx")
+    p.add_argument("--free", action="store_true", help="use keyless public sources only, ignoring configured keys")
+    p.add_argument("--import-results", type=Path, metavar="FILE", help="merge hostnames from a local tool output (one per line, up to 1 MiB)")
     p.add_argument("-f", "--find", action="append", metavar="ENGINE",
                    help="google,bing,duckduckgo,brave,all; repeat or comma-separate")
     p.add_argument("--search-only", action="store_true", help="use only engines selected with -f")
@@ -351,6 +392,7 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     p.add_argument("-o", "--output", type=Path, help="write results to a new file")
     p.add_argument("-oJ", "--jsonl", action="store_true", help="JSON Lines output")
     p.add_argument("-cs", "--show-sources", action="store_true", help="include source names next to each host")
+    p.add_argument("--min-sources", type=int, default=1, metavar="N", help="require at least N source labels per result (not live DNS verification)")
     p.add_argument("-silent", "--silent", action="store_true", help="hide decorative icons and status; errors still shown")
     p.add_argument("--timeout", type=int, default=30, help="per-request timeout in seconds (1–120)")
     p.add_argument("--pages", type=int, default=5, help="Cert Spotter page limit (1–20)")
@@ -365,7 +407,8 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
         p.error("specify -d DOMAIN or -dL FILE")
     if not 1 <= args.timeout <= 120 or not 1 <= args.pages <= 20:
         p.error("timeout must be 1–120; pages must be 1–20")
-    sources = tuple(dict.fromkeys(s.strip() for s in args.sources.split(",") if s.strip()))
+    source_value = args.sources if args.sources is not None else ",".join(FREE_SOURCES if args.free else default_sources)
+    sources = tuple(dict.fromkeys(s.strip() for s in source_value.split(",") if s.strip()))
     if not sources or any(s not in SOURCES for s in sources):
         p.error("choose sources from: " + ", ".join(SOURCES))
     engines = tuple(dict.fromkeys(e.strip().lower() for value in (args.find or [])
@@ -374,9 +417,13 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
         p.error("choose engines from: " + ", ".join(SEARCH_ENGINES))
     if "all" in engines:
         engines = tuple(SEARCH_ENGINES)
+    if args.free and (engines or args.search_only or any(source not in FREE_SOURCES for source in sources)):
+        p.error("--free accepts only keyless passive sources; omit -f, --search-only and otx")
     if args.search_only and not engines:
         p.error("--search-only requires -f ENGINE")
     sources = engines if args.search_only else sources + engines
+    if not 1 <= args.min_sources <= len(sources) + bool(args.import_results):
+        p.error("--min-sources must be between 1 and the number of selected sources")
     if args.output and args.output.exists():
         p.error("output already exists; choose a new filename")
     try:
@@ -393,6 +440,16 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
         p.error(str(exc))
     if not roots or len(roots) > 20:
         p.error("provide 1–20 distinct domains")
+    imported = []
+    if args.import_results:
+        try:
+            with args.import_results.open("rb") as file:
+                data = file.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024:
+                raise ValueError("import-results exceeds 1 MiB")
+            imported = data.decode("utf-8-sig").splitlines()
+        except (OSError, ValueError):
+            p.error("could not read import-results; use a readable UTF-8 file up to 1 MiB")
     if not args.silent:
         show_desert_banner(sys.stderr)
     records, all_failed, partial = [], True, False
@@ -400,7 +457,21 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
     for domain in roots:
         if not args.silent:
             print(f"[*] Inventory: {domain}", file=sys.stderr)
-        hits, warnings, succeeded = discover(domain, sources, args.timeout, args.pages)
+        if args.free:
+            hits, warnings, succeeded = discover(domain, sources, args.timeout, args.pages, anonymous=True)
+        else:
+            hits, warnings, succeeded = discover(domain, sources, args.timeout, args.pages)
+        source_count = len(sources)
+        if args.import_results:
+            for host in valid_children(imported, domain):
+                hits.setdefault(host, set()).add("imported")
+            succeeded += 1
+            source_count += 1
+        before_filter = len(hits)
+        if args.min_sources > 1:
+            hits = {host: labels for host, labels in hits.items() if len(labels) >= args.min_sources}
+            if before_filter and not hits and not args.silent:
+                print(f"[i] {domain}: no candidates met the minimum source count", file=sys.stderr)
         all_failed &= succeeded == 0
         partial |= bool(warnings)
         for warning in warnings:
@@ -410,13 +481,13 @@ Exit codes: 0 success, 1 partial results, 2 failure, 130 interrupted.
             records.append((domain, host, providers))
         if succeeded == 0:
             print(f"[!] {domain}: could not check domain; all selected sources failed. Check connectivity or provider credentials.", file=sys.stderr)
-        elif not hits:
+        elif not hits and not before_filter:
             if warnings:
                 print(f"[!] {domain}: no subdomains returned by available sources; results may be incomplete. Check domain spelling and try again.", file=sys.stderr)
             elif not args.silent:
                 print(f"[i] {domain}: no subdomains found. Check domain spelling; this does not prove the domain does not exist.", file=sys.stderr)
         if not args.silent:
-            print(f"[+] {domain}: {len(hits)} names from {succeeded}/{len(sources)} sources", file=sys.stderr)
+            print(f"[+] {domain}: {len(hits)} names from {succeeded}/{source_count} sources", file=sys.stderr)
     if all_failed:
         print("[!] All sources failed; no output written.", file=sys.stderr)
         return 2
