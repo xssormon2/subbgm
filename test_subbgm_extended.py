@@ -27,7 +27,7 @@ class OfflineTest(unittest.TestCase):
 
     def cli(self, args, result=None):
         out, err = io.StringIO(), io.StringIO()
-        with patch.object(s, "discover", return_value=result if result is not None else ({HOST: {"crtsh"}}, [], 1)) as discover:
+        with patch.object(s, "discover", return_value=result if result is not None else ({HOST: {"subdomaincenter"}}, [], 1)) as discover:
             with redirect_stdout(out), redirect_stderr(err):
                 try:
                     code = s.main(args)
@@ -110,7 +110,7 @@ class TransportTests(OfflineTest):
         with patch.object(s, "build_opener") as opener:
             response = opener.return_value.open.return_value.__enter__.return_value
             response.read.return_value = payload
-            result = s.fetch_json("https://crt.sh/", 7, **kwargs)
+            result = s.fetch_json("https://api.subdomain.center/", 7, **kwargs)
             return result, opener, response
 
     def test_json_list(self):
@@ -160,7 +160,7 @@ class TransportTests(OfflineTest):
 
     def test_reject_embedded_credentials(self):
         with self.assertRaises(ValueError):
-            s.fetch_json("https://user:password@crt.sh/", 1)
+            s.fetch_json("https://user:password@api.subdomain.center/", 1)
 
     def test_reject_localhost(self):
         with self.assertRaises(ValueError):
@@ -172,7 +172,7 @@ class TransportTests(OfflineTest):
 
     def test_reject_alternate_port(self):
         with self.assertRaises(ValueError):
-            s.fetch_json("https://crt.sh:443/", 1)
+            s.fetch_json("https://api.subdomain.center:443/", 1)
 
     def test_rate_limit_redacts_url(self):
         exc = HTTPError("https://serpapi.com/?api_key=" + FAKE_KEY, 429, FAKE_KEY, None, None)
@@ -183,15 +183,15 @@ class TransportTests(OfflineTest):
 
 
 class ProviderTests(OfflineTest):
-    def test_crtsh_query(self):
+    def test_subdomaincenter_query(self):
         with patch.object(s, "fetch_json", return_value=[]) as fetch:
-            self.assertEqual(s.crtsh(ROOT, 4, 5), (set(), None))
+            self.assertEqual(s.subdomaincenter(ROOT, 4, 5), (set(), None))
             query = parse_qs(urlsplit(fetch.call_args.args[0]).query)
-            self.assertEqual(query, {"q": ["%." + ROOT], "output": ["json"]})
+            self.assertEqual(query, {"domain": [ROOT]})
 
-    def test_crtsh_malformed_entries(self):
-        with patch.object(s, "fetch_json", return_value=[None, 5, {"name_value": 3}, {"name_value": HOST}]):
-            self.assertEqual(s.crtsh(ROOT, 1, 1), ({HOST}, None))
+    def test_subdomaincenter_malformed_entries(self):
+        with patch.object(s, "fetch_json", return_value=[None, 5, {"name_value": 3}, HOST]):
+            self.assertEqual(s.subdomaincenter(ROOT, 1, 1), ({HOST}, None))
 
     def test_certspotter_empty(self):
         with patch.object(s, "fetch_json", return_value=[]) as fetch:
@@ -282,31 +282,31 @@ class DiscoveryTests(OfflineTest):
     def test_all_sources_fail(self):
         def failure(*_):
             raise URLError("offline")
-        with patch.dict(s.SOURCES, {"crtsh": failure, "certspotter": failure}):
-            hits, warnings, succeeded = s.discover(ROOT, ("crtsh", "certspotter"), 1, 1)
+        with patch.dict(s.SOURCES, {"subdomaincenter": failure, "certspotter": failure}):
+            hits, warnings, succeeded = s.discover(ROOT, ("subdomaincenter", "certspotter"), 1, 1)
             self.assertEqual((dict(hits), succeeded), ({}, 0))
             self.assertEqual(len(warnings), 2)
 
     def test_partial_provider_warning(self):
-        with patch.dict(s.SOURCES, {"crtsh": lambda *_: ({HOST}, "incomplete")}):
-            hits, warnings, succeeded = s.discover(ROOT, ("crtsh",), 1, 1)
-            self.assertEqual(hits[HOST], {"crtsh"})
-            self.assertEqual((warnings, succeeded), (["crtsh: incomplete"], 1))
+        with patch.dict(s.SOURCES, {"subdomaincenter": lambda *_: ({HOST}, "incomplete")}):
+            hits, warnings, succeeded = s.discover(ROOT, ("subdomaincenter",), 1, 1)
+            self.assertEqual(hits[HOST], {"subdomaincenter"})
+            self.assertEqual((warnings, succeeded), (["subdomaincenter: incomplete"], 1))
 
     def test_filters_provider_noise(self):
-        with patch.dict(s.SOURCES, {"crtsh": lambda *_: ({HOST, ROOT, "*.example.com", "evil.test"}, None)}):
-            hits, _, _ = s.discover(ROOT, ("crtsh",), 1, 1)
+        with patch.dict(s.SOURCES, {"subdomaincenter": lambda *_: ({HOST, ROOT, "*.example.com", "evil.test"}, None)}):
+            hits, _, _ = s.discover(ROOT, ("subdomaincenter",), 1, 1)
             self.assertEqual(set(hits), {HOST})
 
     def test_empty_success(self):
-        with patch.dict(s.SOURCES, {"crtsh": lambda *_: (set(), None)}):
-            self.assertEqual(s.discover(ROOT, ("crtsh",), 1, 1), ({}, [], 1))
+        with patch.dict(s.SOURCES, {"subdomaincenter": lambda *_: (set(), None)}):
+            self.assertEqual(s.discover(ROOT, ("subdomaincenter",), 1, 1), ({}, [], 1))
 
     def test_mocked_end_to_end(self):
         # Exercise real CLI, source dispatch, provider parsing, scope and output together.
         def synthetic(url, *_args, **_kwargs):
-            if urlsplit(url).hostname == "crt.sh":
-                return [{"name_value": HOST + "\n*.example.com\nexternal.test"}]
+            if urlsplit(url).hostname == "api.subdomain.center":
+                return [HOST, "*.example.com", "external.test"]
             if urlsplit(url).hostname == "api.certspotter.com":
                 if "after=" in url:
                     return []
@@ -315,9 +315,9 @@ class DiscoveryTests(OfflineTest):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(s, "fetch_json", side_effect=synthetic):
             with redirect_stdout(out), redirect_stderr(err):
-                code = s.main(["-d", ROOT, "-s", "crtsh,certspotter", "-cs", "-silent"])
+                code = s.main(["-d", ROOT, "-s", "subdomaincenter,certspotter", "-cs", "-silent"])
         self.assertEqual(code, 0)
-        self.assertEqual(out.getvalue(), HOST + "\tcertspotter,crtsh\nb.example.com\tcertspotter\n")
+        self.assertEqual(out.getvalue(), HOST + "\tcertspotter,subdomaincenter\nb.example.com\tcertspotter\n")
 
 
 class CommandTests(OfflineTest):
@@ -367,9 +367,9 @@ class CommandTests(OfflineTest):
         self.assertEqual(discover.call_args.args[1], ("google", "bing"))
 
     def test_source_dedup(self):
-        code, _, _, discover = self.cli(["-d", ROOT, "-s", "crtsh,crtsh"])
+        code, _, _, discover = self.cli(["-d", ROOT, "-s", "subdomaincenter,subdomaincenter"])
         self.assertEqual(code, 0)
-        self.assertEqual(discover.call_args.args[1], ("crtsh",))
+        self.assertEqual(discover.call_args.args[1], ("subdomaincenter",))
 
     def test_list_sources(self):
         code, out, _, discover = self.cli(["-ls"])
@@ -396,7 +396,7 @@ class CommandTests(OfflineTest):
         self.assertEqual((code, out, err), (0, HOST + "\n", ""))
 
     def test_partial_exit_and_warning(self):
-        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({HOST: {"crtsh"}}, ["provider incomplete"], 1))
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({HOST: {"subdomaincenter"}}, ["provider incomplete"], 1))
         self.assertEqual((code, out), (1, HOST + "\n"))
         self.assertIn("provider incomplete", err)
 
@@ -439,13 +439,13 @@ class FileOutputTests(OfflineTest):
             code, out, _, _ = self.cli(["-d", ROOT, "-oJ", "-o", str(path)])
             self.assertEqual(code, 0)
             self.assertEqual(path.read_text(encoding="utf-8"), out)
-            self.assertEqual(json.loads(out), {"domain": ROOT, "host": HOST, "sources": ["crtsh"]})
+            self.assertEqual(json.loads(out), {"domain": ROOT, "host": HOST, "sources": ["subdomaincenter"]})
 
     def test_sorted_source_output(self):
-        result = ({"z.example.com": {"crtsh"}, HOST: {"crtsh", "certspotter"}}, [], 2)
+        result = ({"z.example.com": {"subdomaincenter"}, HOST: {"subdomaincenter", "certspotter"}}, [], 2)
         code, out, _, _ = self.cli(["-d", ROOT, "-cs"], result)
         self.assertEqual(code, 0)
-        self.assertEqual(out, HOST + "\tcertspotter,crtsh\nz.example.com\tcrtsh\n")
+        self.assertEqual(out, HOST + "\tcertspotter,subdomaincenter\nz.example.com\tsubdomaincenter\n")
 
     def test_missing_output_parent(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -574,7 +574,7 @@ class DesertBannerTests(OfflineTest):
 
     def run_terminal(self, args):
         out, err = io.StringIO(), self.Terminal()
-        with patch.object(s, "discover", return_value=({HOST: {"crtsh"}}, [], 1)):
+        with patch.object(s, "discover", return_value=({HOST: {"subdomaincenter"}}, [], 1)):
             with redirect_stdout(out), redirect_stderr(err):
                 code = s.main(args)
         return code, out.getvalue(), err.getvalue()
@@ -624,7 +624,7 @@ class DesertBannerTests(OfflineTest):
     def test_list_sources_not_decorated(self):
         code, out, err = self.run_terminal(["-ls"])
         self.assertEqual(code, 0)
-        self.assertIn("crtsh", out)
+        self.assertIn("subdomaincenter", out)
         self.assertEqual(err, "")
 
 
@@ -729,13 +729,13 @@ class BackupProviderTests(OfflineTest):
         with patch.dict(s.os.environ, {}, clear=True):
             code, _, _, discover = self.cli(["-d", ROOT])
         self.assertEqual(code, 0)
-        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "urlscan"))
+        self.assertEqual(discover.call_args.args[1], ("subdomaincenter", "certspotter", "urlscan", "hackertarget"))
 
     def test_otx_automatically_enabled_with_key(self):
         with patch.dict(s.os.environ, {"OTX_API_KEY": FAKE_KEY}, clear=True):
             code, _, _, discover = self.cli(["-d", ROOT])
         self.assertEqual(code, 0)
-        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "otx", "urlscan"))
+        self.assertEqual(discover.call_args.args[1], ("subdomaincenter", "certspotter", "otx", "urlscan", "hackertarget"))
 
     def test_otx_explicit_selection_without_key(self):
         with patch.dict(s.os.environ, {}, clear=True):
@@ -753,7 +753,7 @@ class BackupProviderTests(OfflineTest):
     def test_fallback_end_to_end_with_scope_and_dedup(self):
         def response(url, *_args, **_kwargs):
             host = urlsplit(url).hostname
-            if host == "crt.sh":
+            if host == "api.subdomain.center":
                 raise HTTPError(url, 502, "unavailable", None, None)
             if host == "api.certspotter.com":
                 return []
@@ -765,7 +765,130 @@ class BackupProviderTests(OfflineTest):
         out, err = io.StringIO(), io.StringIO()
         with patch.object(s, "fetch_json", side_effect=response):
             with redirect_stdout(out), redirect_stderr(err):
-                code = s.main(["-d", ROOT, "-s", "crtsh,certspotter,otx,urlscan", "-cs", "-silent"])
+                code = s.main(["-d", ROOT, "-s", "subdomaincenter,certspotter,otx,urlscan", "-cs", "-silent"])
         self.assertEqual(code, 1)
         self.assertEqual(out.getvalue(), HOST + "\totx,urlscan\nb.example.com\turlscan\n")
         self.assertIn("HTTP 502", err.getvalue())
+
+
+class FreeProviderTests(OfflineTest):
+    def test_subdomaincenter_result_cap(self):
+        with patch.object(s, "fetch_json", return_value=[f"n{i}.example.com" for i in range(500)]):
+            names, warning = s.subdomaincenter(ROOT, 1, 1)
+            self.assertEqual(len(names), 500)
+            self.assertIn("limit", warning)
+
+    def test_hackertarget_csv_hostnames_only(self):
+        data = b"a.example.com,192.0.2.1\nb.example.com,2001:db8::1\na.example.com,192.0.2.2"
+        with patch.object(s, "fetch_bytes", return_value=data) as fetch:
+            self.assertEqual(s.hackertarget(ROOT, 4, 1), ({HOST, "b.example.com"}, None))
+            self.assertEqual(fetch.call_args.args, ("https://api.hackertarget.com/hostsearch/?q=example.com", 4))
+            self.assertEqual(fetch.call_args.kwargs, {"accept": "text/plain"})
+
+    def test_hackertarget_quota(self):
+        with patch.object(s, "fetch_bytes", return_value=b"API count exceeded"):
+            with self.assertRaisesRegex(ValueError, "quota exceeded"):
+                s.hackertarget(ROOT, 1, 1)
+
+    def test_hackertarget_malformed_redacted(self):
+        with patch.object(s, "fetch_bytes", return_value=FAKE_KEY.encode()):
+            with self.assertRaises(ValueError) as err:
+                s.hackertarget(ROOT, 1, 1)
+            self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_hackertarget_empty(self):
+        with patch.object(s, "fetch_bytes", return_value=b"No DNS A records found"):
+            self.assertEqual(s.hackertarget(ROOT, 1, 1), (set(), None))
+
+    def test_hackertarget_result_cap(self):
+        data = "\n".join(f"n{i}.example.com,192.0.2.1" for i in range(50)).encode()
+        with patch.object(s, "fetch_bytes", return_value=data):
+            hits, warning = s.hackertarget(ROOT, 1, 1)
+            self.assertEqual(len(hits), 50)
+            self.assertIn("limit", warning)
+
+    def test_hackertarget_ignores_bad_address(self):
+        with patch.object(s, "fetch_bytes", return_value=b"a.example.com,192.0.2.1\nb.example.com,invalid"):
+            self.assertEqual(s.hackertarget(ROOT, 1, 1), ({HOST}, None))
+
+    def test_free_mode_excludes_authenticated_sources(self):
+        with patch.dict(s.os.environ, {"OTX_API_KEY": FAKE_KEY}, clear=True):
+            code, _, _, discover = self.cli(["-d", ROOT, "--free"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], s.FREE_SOURCES)
+        self.assertTrue(discover.call_args.kwargs["anonymous"])
+
+    def test_free_mode_conflicts_with_keyed_search(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--free", "-f", "google"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_free_mode_conflicts_with_otx(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--free", "-s", "otx"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_free_mode_never_sends_configured_keys(self):
+        def response(url, *args, **kwargs):
+            self.assertNotIn(FAKE_KEY, url)
+            self.assertNotIn(FAKE_KEY, repr((args, kwargs)))
+            if urlsplit(url).hostname == "api.certspotter.com":
+                self.assertIsNone(args[1])
+                return []
+            if urlsplit(url).hostname == "urlscan.io":
+                self.assertEqual(kwargs["extra_headers"], {})
+                return {"results": []}
+            self.fail("unexpected source")
+        with patch.dict(s.os.environ, {"CERTSPOTTER_API_KEY": FAKE_KEY, "URLSCAN_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", side_effect=response):
+                hits, warnings, count = s.discover(ROOT, ("certspotter", "urlscan"), 1, 1, anonymous=True)
+        self.assertEqual((dict(hits), warnings, count), ({}, [], 2))
+
+    def test_free_sources_scope_and_aggregation(self):
+        with patch.object(s, "fetch_json", return_value=[HOST, "bad.example.com.evil.test", "*.example.com"]):
+            with patch.object(s, "fetch_bytes", return_value=b"a.example.com,192.0.2.1\nb.example.com,192.0.2.2"):
+                hits, warnings, count = s.discover(ROOT, ("subdomaincenter", "hackertarget"), 1, 1)
+        self.assertEqual((warnings, count), ([], 2))
+        self.assertEqual(dict(hits), {HOST: {"subdomaincenter", "hackertarget"}, "b.example.com": {"hackertarget"}})
+
+    def test_import_other_tool_results(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tool.txt"
+            path.write_text(HOST + "\nb.example.com\nforeign.test\n*.example.com\n", encoding="utf-8")
+            code, out, _, _ = self.cli(["-d", ROOT, "-cs", "--import-results", str(path)])
+            self.assertEqual(code, 0)
+            self.assertEqual(out, HOST + "\timported,subdomaincenter\nb.example.com\timported\n")
+
+    def test_import_results_oversize(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tool.txt"
+            path.write_bytes(b"x" * (1024 * 1024 + 1))
+            code, _, _, discover = self.cli(["-d", ROOT, "--import-results", str(path)])
+            self.assertEqual(code, 2)
+            discover.assert_not_called()
+
+    def test_import_results_kept_when_sources_fail(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tool.txt"
+            path.write_text(HOST + "\n", encoding="utf-8")
+            code, out, err, _ = self.cli(["-d", ROOT, "--import-results", str(path), "-silent"], ({}, ["provider failed"], 0))
+            self.assertEqual((code, out), (1, HOST + "\n"))
+            self.assertIn("provider failed", err)
+
+
+class CorroborationTests(OfflineTest):
+    def test_min_sources_filters_single_provider(self):
+        result = ({HOST: {"subdomaincenter", "hackertarget"}, "b.example.com": {"subdomaincenter"}}, [], 4)
+        code, out, _, _ = self.cli(["-d", ROOT, "-cs", "--min-sources", "2"], result)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, HOST + "\thackertarget,subdomaincenter\n")
+
+    def test_min_sources_impossible_rejected(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-s", "hackertarget", "--min-sources", "2"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_min_sources_empty_explained(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "--min-sources", "2"], ({HOST: {"hackertarget"}}, [], 4))
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("no candidates met the minimum source count", err)
