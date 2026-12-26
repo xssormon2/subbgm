@@ -556,3 +556,73 @@ class ErrorReportingTests(OfflineTest):
         self.assertEqual((code, out), (2, ""))
         self.assertIn("all selected sources failed", err)
         self.assertIn("Check connectivity or provider credentials", err)
+
+
+class DesertBannerTests(OfflineTest):
+    class Terminal(io.StringIO):
+        @property
+        def encoding(self):
+            return "utf-8"
+
+        def isatty(self):
+            return True
+
+    class AsciiTerminal(Terminal):
+        @property
+        def encoding(self):
+            return "ascii"
+
+    def run_terminal(self, args):
+        out, err = io.StringIO(), self.Terminal()
+        with patch.object(s, "discover", return_value=({HOST: {"crtsh"}}, [], 1)):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = s.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_desert_icons_only(self):
+        terminal = self.Terminal()
+        s.show_desert_banner(terminal)
+        self.assertEqual(terminal.getvalue(), "🌴  🐪  ☀️\n")
+
+    def test_non_interactive_no_banner(self):
+        capture = io.StringIO()
+        s.show_desert_banner(capture)
+        self.assertEqual(capture.getvalue(), "")
+
+    def test_unsupported_encoding_no_banner(self):
+        terminal = self.AsciiTerminal()
+        s.show_desert_banner(terminal)
+        self.assertEqual(terminal.getvalue(), "")
+
+    def test_terminal_scan_decorated(self):
+        code, out, err = self.run_terminal(["-d", ROOT])
+        self.assertEqual((code, out), (0, HOST + "\n"))
+        self.assertTrue(err.startswith("🌴  🐪  ☀️\n"))
+
+    def test_silent_hides_banner(self):
+        code, out, err = self.run_terminal(["-d", ROOT, "-silent"])
+        self.assertEqual((code, out, err), (0, HOST + "\n", ""))
+
+    def test_jsonl_and_file_not_decorated(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "results.jsonl"
+            code, out, err = self.run_terminal(["-d", ROOT, "-oJ", "-o", str(path)])
+            self.assertEqual(code, 0)
+            self.assertTrue(err.startswith("🌴  🐪  ☀️\n"))
+            self.assertEqual(path.read_text(encoding="utf-8"), out)
+            self.assertEqual(json.loads(out)["host"], HOST)
+            self.assertNotIn("🐪", out)
+
+    def test_banner_once_for_multiple_domains(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "domains.txt"
+            path.write_text("example.com\nexample.net\n", encoding="utf-8")
+            code, _, err = self.run_terminal(["-dL", str(path)])
+            self.assertEqual(code, 0)
+            self.assertEqual(err.count("🌴  🐪  ☀️"), 1)
+
+    def test_list_sources_not_decorated(self):
+        code, out, err = self.run_terminal(["-ls"])
+        self.assertEqual(code, 0)
+        self.assertIn("crtsh", out)
+        self.assertEqual(err, "")
