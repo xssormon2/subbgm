@@ -454,3 +454,105 @@ class FileOutputTests(OfflineTest):
             self.assertEqual((code, out), (2, ""))
             self.assertIn("Could not save output", err)
             self.assertFalse(path.exists())
+
+
+class URLInputTests(OfflineTest):
+    def test_bare_domain_unchanged(self):
+        self.assertEqual(s.input_domain(" EXAMPLE.COM. "), ROOT)
+
+    def test_http_url(self):
+        self.assertEqual(s.input_domain("http://example.com"), ROOT)
+
+    def test_https_url(self):
+        self.assertEqual(s.input_domain("https://example.com/"), ROOT)
+
+    def test_scheme_case(self):
+        self.assertEqual(s.input_domain("HTTPS://EXAMPLE.COM/"), ROOT)
+
+    def test_bare_domain_with_path(self):
+        self.assertEqual(s.input_domain("example.com/page"), ROOT)
+
+    def test_url_path_query_fragment_ignored(self):
+        self.assertEqual(s.input_domain("https://example.com/a?token=synthetic#section"), ROOT)
+
+    def test_bare_domain_with_url_in_query(self):
+        self.assertEqual(s.input_domain("example.com/page?next=https://other.example/"), ROOT)
+
+    def test_valid_port_ignored(self):
+        self.assertEqual(s.input_domain("https://example.com:8443/page"), ROOT)
+
+    def test_subdomain_not_rewritten(self):
+        self.assertEqual(s.input_domain("https://a.example.com/page"), HOST)
+
+    def test_unsupported_protocol(self):
+        with self.assertRaises(ValueError):
+            s.input_domain("ftp://example.com/page")
+
+    def test_credentials_rejected_without_echo(self):
+        with self.assertRaises(ValueError) as err:
+            s.input_domain("https://user:" + FAKE_KEY + "@example.com/")
+        self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_ip_url_rejected(self):
+        with self.assertRaises(ValueError):
+            s.input_domain("https://127.0.0.1/")
+
+    def test_empty_host_rejected(self):
+        with self.assertRaises(ValueError):
+            s.input_domain("https:///page")
+
+    def test_invalid_ports_rejected(self):
+        for url in ("https://example.com:abc/", "https://example.com:65536/", "https://example.com:0/", "https://example.com:/"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                s.input_domain(url)
+
+    def test_control_and_backslash_rejected(self):
+        for url in ("https://exa\nmple.com/", "https://example.com\\@other.example/"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                s.input_domain(url)
+
+    def test_cli_passes_only_hostname(self):
+        code, out, err, discover = self.cli(["-d", "https://example.com/page?token=" + FAKE_KEY])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[0], ROOT)
+        self.assertNotIn(FAKE_KEY, out + err)
+
+    def test_cli_domain_list_mixed_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "domains.txt"
+            path.write_text("http://example.com/path\nexample.com\nhttps://EXAMPLE.COM/\n", encoding="utf-8")
+            code, _, _, discover = self.cli(["-dL", str(path)])
+            self.assertEqual(code, 0)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args[0], ROOT)
+
+
+class ErrorReportingTests(OfflineTest):
+    def test_invalid_input_actionable_error(self):
+        code, out, err, discover = self.cli(["-d", "https://bad..example/"])
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("invalid hostname", err)
+        self.assertIn("example.com", err)
+        discover.assert_not_called()
+
+    def test_empty_result_explains_limit(self):
+        code, out, err, _ = self.cli(["-d", ROOT], ({}, [], 2))
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("no subdomains found", err)
+        self.assertIn("does not prove the domain does not exist", err)
+
+    def test_empty_result_silent(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({}, [], 2))
+        self.assertEqual((code, out, err), (0, "", ""))
+
+    def test_empty_partial_result(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({}, ["HTTP 429"], 1))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("results may be incomplete", err)
+        self.assertIn("HTTP 429", err)
+
+    def test_all_providers_fail_actionable(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({}, ["network error"], 0))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("all selected sources failed", err)
+        self.assertIn("Check connectivity or provider credentials", err)
