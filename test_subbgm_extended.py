@@ -1,0 +1,456 @@
+"""Deterministic regression tests; no real network or real credentials."""
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout, redirect_stderr
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+import subbgm as s
+
+ROOT = "example.com"
+HOST = "a.example.com"
+FAKE_KEY = "synthetic-test-token-not-a-real-key"
+
+
+class OfflineTest(unittest.TestCase):
+    def setUp(self):
+        # Fail closed if a test unexpectedly attempts real provider access.
+        guard = patch.object(s, "build_opener", side_effect=AssertionError("Unexpected network access"))
+        guard.start()
+        self.addCleanup(guard.stop)
+
+    def cli(self, args, result=None):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(s, "discover", return_value=result if result is not None else ({HOST: {"crtsh"}}, [], 1)) as discover:
+            with redirect_stdout(out), redirect_stderr(err):
+                try:
+                    code = s.main(args)
+                except SystemExit as exc:
+                    code = exc.code
+        return code, out.getvalue(), err.getvalue(), discover
+
+
+class DomainTests(OfflineTest):
+    def test_idna(self):
+        self.assertEqual(s.domain_name("bücher.example"), "xn--bcher-kva.example")
+
+    def test_max_label(self):
+        self.assertEqual(s.domain_name("a" * 63 + ".example"), "a" * 63 + ".example")
+
+    def test_overlong_label(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("a" * 64 + ".example")
+
+    def test_max_domain(self):
+        name = ".".join(["a" * 63] * 3 + ["b" * 61])
+        self.assertEqual(len(name), 253)
+        self.assertEqual(s.domain_name(name), name)
+
+    def test_overlong_domain(self):
+        with self.assertRaises(ValueError):
+            s.domain_name(".".join(["a" * 63] * 3 + ["b" * 62]))
+
+    def test_trailing_hyphen(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("bad-.example")
+
+    def test_underscore(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("_bad.example")
+
+    def test_ipv6(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("2001:db8::1")
+
+    def test_port(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("example.com:443")
+
+    def test_url_path(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("example.com/path")
+
+    def test_control_character(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("a\n.example.com")
+
+    def test_shell_punctuation(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("example.com;echo")
+
+    def test_empty(self):
+        with self.assertRaises(ValueError):
+            s.domain_name(" ")
+
+    def test_invalid_unicode(self):
+        with self.assertRaises(ValueError):
+            s.domain_name("a\ud800.example")
+
+    def test_scope_case_dedup(self):
+        self.assertEqual(s.valid_children([HOST, " A.EXAMPLE.COM. "], ROOT), {HOST})
+
+    def test_scope_prefix_trick(self):
+        self.assertEqual(s.valid_children(["fakeexample.com", "a.example.com.invalid"], ROOT), set())
+
+    def test_scope_nested(self):
+        self.assertEqual(s.valid_children(["x.y.example.com"], ROOT), {"x.y.example.com"})
+
+    def test_scope_non_strings(self):
+        self.assertEqual(s.valid_children([None, 1, {}, [], True], ROOT), set())
+
+
+class TransportTests(OfflineTest):
+    def request(self, payload, **kwargs):
+        with patch.object(s, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.return_value = payload
+            result = s.fetch_json("https://crt.sh/", 7, **kwargs)
+            return result, opener, response
+
+    def test_json_list(self):
+        result, _, _ = self.request(b'[{"name":"a"}]')
+        self.assertEqual(result, [{"name": "a"}])
+
+    def test_json_dict(self):
+        result, _, _ = self.request(b'{"ok":true}', expected=dict)
+        self.assertEqual(result, {"ok": True})
+
+    def test_wrong_json_type(self):
+        with self.assertRaisesRegex(ValueError, "unexpected JSON"):
+            self.request(b'{}')
+
+    def test_bad_json(self):
+        with self.assertRaises(json.JSONDecodeError):
+            self.request(b'not json')
+
+    def test_timeout_forwarded(self):
+        _, opener, _ = self.request(b'[]')
+        self.assertEqual(opener.return_value.open.call_args.kwargs["timeout"], 7)
+
+    def test_bounded_read(self):
+        _, _, response = self.request(b'[]')
+        response.read.assert_called_once_with(s.MAX_BYTES + 1)
+
+    def test_authorization_header(self):
+        _, opener, _ = self.request(b'[]', token=FAKE_KEY)
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + FAKE_KEY)
+
+    def test_default_headers(self):
+        _, opener, _ = self.request(b'[]')
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("Accept"), "application/json")
+        self.assertEqual(request.get_header("User-agent"), "subbgm/" + s.VERSION)
+        self.assertIsNone(request.get_header("Authorization"))
+
+    def test_extra_header(self):
+        _, opener, _ = self.request(b'[]', extra_headers={"X-Subscription-Token": FAKE_KEY})
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("X-subscription-token"), FAKE_KEY)
+
+    def test_redirect_handler_installed(self):
+        _, opener, _ = self.request(b'[]')
+        self.assertIsInstance(opener.call_args.args[0], s.NoRedirect)
+
+    def test_reject_embedded_credentials(self):
+        with self.assertRaises(ValueError):
+            s.fetch_json("https://user:password@crt.sh/", 1)
+
+    def test_reject_localhost(self):
+        with self.assertRaises(ValueError):
+            s.fetch_json("https://127.0.0.1/", 1)
+
+    def test_reject_non_http_scheme(self):
+        with self.assertRaises(ValueError):
+            s.fetch_json("file:///etc/passwd", 1)
+
+    def test_reject_alternate_port(self):
+        with self.assertRaises(ValueError):
+            s.fetch_json("https://crt.sh:443/", 1)
+
+    def test_rate_limit_redacts_url(self):
+        exc = HTTPError("https://serpapi.com/?api_key=" + FAKE_KEY, 429, FAKE_KEY, None, None)
+        self.assertEqual(s.describe_error(exc), "HTTP 429 (rate limited)")
+
+    def test_io_error_redacts_secret(self):
+        self.assertNotIn(FAKE_KEY, s.describe_error(OSError(FAKE_KEY)))
+
+
+class ProviderTests(OfflineTest):
+    def test_crtsh_query(self):
+        with patch.object(s, "fetch_json", return_value=[]) as fetch:
+            self.assertEqual(s.crtsh(ROOT, 4, 5), (set(), None))
+            query = parse_qs(urlsplit(fetch.call_args.args[0]).query)
+            self.assertEqual(query, {"q": ["%." + ROOT], "output": ["json"]})
+
+    def test_crtsh_malformed_entries(self):
+        with patch.object(s, "fetch_json", return_value=[None, 5, {"name_value": 3}, {"name_value": HOST}]):
+            self.assertEqual(s.crtsh(ROOT, 1, 1), ({HOST}, None))
+
+    def test_certspotter_empty(self):
+        with patch.object(s, "fetch_json", return_value=[]) as fetch:
+            self.assertEqual(s.certspotter(ROOT, 1, 5), (set(), None))
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_certspotter_limit(self):
+        with patch.object(s, "fetch_json", return_value=[{"id": "1", "dns_names": [HOST]}]) as fetch:
+            names, warning = s.certspotter(ROOT, 1, 1)
+            self.assertEqual(names, {HOST})
+            self.assertIn("page limit", warning)
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_certspotter_repeated_cursor(self):
+        with patch.object(s, "fetch_json", return_value=[{"id": "1", "dns_names": [HOST]}]) as fetch:
+            names, warning = s.certspotter(ROOT, 1, 5)
+            self.assertEqual(names, {HOST})
+            self.assertIn("repeated", warning)
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_certspotter_missing_cursor(self):
+        with patch.object(s, "fetch_json", return_value=[{"dns_names": [HOST]}]):
+            names, warning = s.certspotter(ROOT, 1, 5)
+            self.assertEqual(names, {HOST})
+            self.assertIn("missing", warning)
+
+    def test_certspotter_first_page_error(self):
+        with patch.object(s, "fetch_json", side_effect=URLError("offline")):
+            with self.assertRaises(URLError):
+                s.certspotter(ROOT, 1, 5)
+
+    def test_certspotter_token(self):
+        with patch.dict(s.os.environ, {"CERTSPOTTER_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value=[]) as fetch:
+                s.certspotter(ROOT, 1, 1)
+                self.assertEqual(fetch.call_args.args[2], FAKE_KEY)
+                self.assertNotIn(FAKE_KEY, fetch.call_args.args[0])
+
+    def test_serpapi_query(self):
+        with patch.dict(s.os.environ, {"SERPAPI_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={}) as fetch:
+                self.assertEqual(s.serp_search("google", ROOT, 2, 1), (set(), None))
+                self.assertEqual(parse_qs(urlsplit(fetch.call_args.args[0]).query),
+                                 {"engine": ["google"], "q": ["site:" + ROOT], "api_key": [FAKE_KEY]})
+
+    def test_serpapi_error_redacted(self):
+        with patch.dict(s.os.environ, {"SERPAPI_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"error": FAKE_KEY}):
+                with self.assertRaises(ValueError) as err:
+                    s.serp_search("bing", ROOT, 1, 1)
+                self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_serpapi_network_error_redacted(self):
+        with patch.dict(s.os.environ, {"SERPAPI_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", side_effect=URLError(FAKE_KEY)):
+                with self.assertRaises(ValueError) as err:
+                    s.serp_search("duckduckgo", ROOT, 1, 1)
+                self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_brave_error_redacted(self):
+        with patch.dict(s.os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"error": FAKE_KEY}):
+                with self.assertRaises(ValueError) as err:
+                    s.brave_search(ROOT, 1, 1)
+                self.assertNotIn(FAKE_KEY, str(err.exception))
+
+    def test_brave_bad_web_field(self):
+        with patch.dict(s.os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_KEY}, clear=True):
+            with patch.object(s, "fetch_json", return_value={"web": []}):
+                with self.assertRaisesRegex(ValueError, "unexpected Brave"):
+                    s.brave_search(ROOT, 1, 1)
+
+    def test_search_results_wrong_type(self):
+        with self.assertRaises(ValueError):
+            s.result_hosts({}, "link")
+
+    def test_search_results_malformed_urls(self):
+        entries = [None, 5, {"link": None}, {"link": "https://["}, {"link": "ftp://a.example.com"}]
+        self.assertEqual(s.result_hosts(entries, "link"), set())
+
+    def test_search_results_no_target_request(self):
+        with patch.object(s, "fetch_json") as fetch:
+            self.assertEqual(s.result_hosts([{"url": "https://a.example.com:443/page"}], "url"), {HOST})
+            fetch.assert_not_called()
+
+
+class DiscoveryTests(OfflineTest):
+    def test_all_sources_fail(self):
+        def failure(*_):
+            raise URLError("offline")
+        with patch.dict(s.SOURCES, {"crtsh": failure, "certspotter": failure}):
+            hits, warnings, succeeded = s.discover(ROOT, ("crtsh", "certspotter"), 1, 1)
+            self.assertEqual((dict(hits), succeeded), ({}, 0))
+            self.assertEqual(len(warnings), 2)
+
+    def test_partial_provider_warning(self):
+        with patch.dict(s.SOURCES, {"crtsh": lambda *_: ({HOST}, "incomplete")}):
+            hits, warnings, succeeded = s.discover(ROOT, ("crtsh",), 1, 1)
+            self.assertEqual(hits[HOST], {"crtsh"})
+            self.assertEqual((warnings, succeeded), (["crtsh: incomplete"], 1))
+
+    def test_filters_provider_noise(self):
+        with patch.dict(s.SOURCES, {"crtsh": lambda *_: ({HOST, ROOT, "*.example.com", "evil.test"}, None)}):
+            hits, _, _ = s.discover(ROOT, ("crtsh",), 1, 1)
+            self.assertEqual(set(hits), {HOST})
+
+    def test_empty_success(self):
+        with patch.dict(s.SOURCES, {"crtsh": lambda *_: (set(), None)}):
+            self.assertEqual(s.discover(ROOT, ("crtsh",), 1, 1), ({}, [], 1))
+
+    def test_mocked_end_to_end(self):
+        # Exercise real CLI, source dispatch, provider parsing, scope and output together.
+        def synthetic(url, *_args, **_kwargs):
+            if urlsplit(url).hostname == "crt.sh":
+                return [{"name_value": HOST + "\n*.example.com\nexternal.test"}]
+            if urlsplit(url).hostname == "api.certspotter.com":
+                if "after=" in url:
+                    return []
+                return [{"id": "1", "dns_names": [HOST, "b.example.com"]}]
+            self.fail("Unexpected provider")
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(s, "fetch_json", side_effect=synthetic):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = s.main(["-d", ROOT, "-cs", "-silent"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), HOST + "\tcertspotter,crtsh\nb.example.com\tcertspotter\n")
+
+
+class CommandTests(OfflineTest):
+    def test_missing_domain(self):
+        code, _, _, discover = self.cli([])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_exclusive_domain_options(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-dL", "domains.txt"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_unknown_certificate_source(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-s", "invalid"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_upper_timeout(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--timeout", "121"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_upper_pages(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--pages", "21"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_zero_pages(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--pages", "0"])
+        self.assertEqual(code, 2)
+        discover.assert_not_called()
+
+    def test_valid_limits(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "--timeout", "120", "--pages", "20"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[2:], (120, 20))
+
+    def test_all_engines(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-f", "all", "--search-only"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], tuple(s.SEARCH_ENGINES))
+
+    def test_engine_dedup_case(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-f", "Google,bing", "-f", "google", "--search-only"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], ("google", "bing"))
+
+    def test_source_dedup(self):
+        code, _, _, discover = self.cli(["-d", ROOT, "-s", "crtsh,crtsh"])
+        self.assertEqual(code, 0)
+        self.assertEqual(discover.call_args.args[1], ("crtsh",))
+
+    def test_list_sources(self):
+        code, out, _, discover = self.cli(["-ls"])
+        self.assertEqual(code, 0)
+        for source in (*s.SOURCES, *s.SEARCH_ENGINES):
+            self.assertIn(source, out)
+        discover.assert_not_called()
+
+    def test_version_subprocess(self):
+        result = subprocess.run([sys.executable, str(Path(s.__file__)), "--version"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "subbgm " + s.VERSION)
+
+    def test_help_subprocess(self):
+        result = subprocess.run([sys.executable, str(Path(s.__file__)), "--help"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--search-only", result.stdout)
+        self.assertIn("Exit codes:", result.stdout)
+
+    def test_silent_no_status(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"])
+        self.assertEqual((code, out, err), (0, HOST + "\n", ""))
+
+    def test_partial_exit_and_warning(self):
+        code, out, err, _ = self.cli(["-d", ROOT, "-silent"], ({HOST: {"crtsh"}}, ["provider incomplete"], 1))
+        self.assertEqual((code, out), (1, HOST + "\n"))
+        self.assertIn("provider incomplete", err)
+
+
+class FileOutputTests(OfflineTest):
+    def test_domain_list_bom_comments_dedup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "domains.txt"
+            path.write_text("# test\nEXAMPLE.COM.\nexample.com\n\n", encoding="utf-8-sig")
+            code, _, _, discover = self.cli(["-dL", str(path), "-silent"])
+            self.assertEqual(code, 0)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args[0], ROOT)
+
+    def test_domain_list_limit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "domains.txt"
+            path.write_text("\n".join(f"d{i}.example" for i in range(21)), encoding="utf-8")
+            code, _, _, discover = self.cli(["-dL", str(path)])
+            self.assertEqual(code, 2)
+            discover.assert_not_called()
+
+    def test_domain_list_missing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            code, _, _, discover = self.cli(["-dL", str(Path(temp) / "missing.txt")])
+            self.assertEqual(code, 2)
+            discover.assert_not_called()
+
+    def test_domain_list_bad_encoding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "domains.txt"
+            path.write_bytes(b"\xff\xfe")
+            code, _, _, discover = self.cli(["-dL", str(path)])
+            self.assertEqual(code, 2)
+            discover.assert_not_called()
+
+    def test_jsonl_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "out.jsonl"
+            code, out, _, _ = self.cli(["-d", ROOT, "-oJ", "-o", str(path)])
+            self.assertEqual(code, 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), out)
+            self.assertEqual(json.loads(out), {"domain": ROOT, "host": HOST, "sources": ["crtsh"]})
+
+    def test_sorted_source_output(self):
+        result = ({"z.example.com": {"crtsh"}, HOST: {"crtsh", "certspotter"}}, [], 2)
+        code, out, _, _ = self.cli(["-d", ROOT, "-cs"], result)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, HOST + "\tcertspotter,crtsh\nz.example.com\tcrtsh\n")
+
+    def test_missing_output_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "missing" / "out.txt"
+            code, out, err, _ = self.cli(["-d", ROOT, "-o", str(path)])
+            self.assertEqual((code, out), (2, ""))
+            self.assertIn("Could not save output", err)
+            self.assertFalse(path.exists())
