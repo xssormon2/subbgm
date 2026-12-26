@@ -14,9 +14,9 @@ class Tests(unittest.TestCase):
             "evil-example.com", "a.example.com.evil.net", "*.example.com", "b.a.example.com", None], "example.com"),
             {"a.example.com", "b.a.example.com"})
     @patch("subbgm.fetch_json")
-    def test_crtsh(self, fetch):
-        fetch.return_value = [{"name_value": "a.example.com\nb.example.com"}, {"name_value": "a.example.com"}, {}]
-        self.assertEqual(s.crtsh("example.com", 2, 1), ({"a.example.com", "b.example.com"}, None))
+    def test_subdomaincenter(self, fetch):
+        fetch.return_value = ["a.example.com", "b.example.com", "a.example.com", {}]
+        self.assertEqual(s.subdomaincenter("example.com", 2, 1), ({"a.example.com", "b.example.com"}, None))
     @patch("subbgm.fetch_json")
     def test_certspotter(self, fetch):
         fetch.side_effect = [[{"id": "5", "dns_names": ["a.example.com"]}],
@@ -30,22 +30,22 @@ class Tests(unittest.TestCase):
         names, warning = s.certspotter("example.com", 2, 5)
         self.assertEqual(names, {"a.example.com"})
         self.assertIn("429", warning)
-    @patch.dict(s.SOURCES, {"crtsh": lambda *_: ({"a.example.com"}, None),
+    @patch.dict(s.SOURCES, {"subdomaincenter": lambda *_: ({"a.example.com"}, None),
                             "certspotter": lambda *_: ({"a.example.com", "b.example.com"}, None)})
     def test_aggregate(self):
-        hits, warnings, count = s.discover("example.com", ("crtsh", "certspotter"), 2, 5)
-        self.assertEqual(hits["a.example.com"], {"crtsh", "certspotter"})
+        hits, warnings, count = s.discover("example.com", ("subdomaincenter", "certspotter"), 2, 5)
+        self.assertEqual(hits["a.example.com"], {"subdomaincenter", "certspotter"})
         self.assertEqual(hits["b.example.com"], {"certspotter"})
         self.assertEqual((warnings, count), ([], 2))
-    @patch.dict(s.SOURCES, {"crtsh": lambda *_: (_ for _ in ()).throw(ValueError("bad JSON")),
+    @patch.dict(s.SOURCES, {"subdomaincenter": lambda *_: (_ for _ in ()).throw(ValueError("bad JSON")),
                             "certspotter": lambda *_: ({"a.example.com"}, None)})
     def test_source_failure(self):
-        hits, warnings, count = s.discover("example.com", ("crtsh", "certspotter"), 2, 5)
+        hits, warnings, count = s.discover("example.com", ("subdomaincenter", "certspotter"), 2, 5)
         self.assertEqual((set(hits), count), ({"a.example.com"}, 1))
         self.assertIn("bad JSON", warnings[0])
     def test_json(self):
         import json
-        row = next(s.format_records([("example.com", "a.example.com", {"crtsh"})], True))
+        row = next(s.format_records([("example.com", "a.example.com", {"subdomaincenter"})], True))
         self.assertEqual(json.loads(row)["host"], "a.example.com")
 
 class SearchTests(unittest.TestCase):
@@ -89,16 +89,16 @@ class SearchTests(unittest.TestCase):
     @patch.dict(s.os.environ, {}, clear=True)
     @patch("subbgm.discover")
     def test_cli_find_combines(self, discover):
-        discover.return_value=({}, [], 5)
+        discover.return_value=({}, [], 6)
         self.assertEqual(s.main(["-d","example.com","-f","google,bing","-silent"]),0)
-        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "urlscan", "google", "bing"))
+        self.assertEqual(discover.call_args.args[1], ("subdomaincenter", "certspotter", "urlscan", "hackertarget", "google", "bing"))
 
 class CLISafetyTests(unittest.TestCase):
     @patch("subbgm.discover")
     def test_new_output_and_no_overwrite(self, discover):
         import tempfile
         from pathlib import Path
-        discover.return_value = ({"a.example.com":{"crtsh"}}, [], 1)
+        discover.return_value = ({"a.example.com":{"subdomaincenter"}}, [], 1)
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out.txt"
             self.assertEqual(s.main(["-d","example.com","-o",str(output),"-silent"]),0)
@@ -131,8 +131,8 @@ class CLISafetyTests(unittest.TestCase):
 class FinalReviewTests(unittest.TestCase):
     @patch("subbgm.build_opener")
     def test_no_network_to_other_hosts(self, opener):
-        for url in ("http://crt.sh/", "https://example.com/", "https://crt.sh.evil.test/",
-                    "https://crt.sh@example.com/", "https://crt.sh:444/"):
+        for url in ("http://api.subdomain.center/", "https://example.com/", "https://api.subdomain.center.evil.test/",
+                    "https://api.subdomain.center@example.com/", "https://api.subdomain.center:444/"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 s.fetch_json(url, 1)
         opener.assert_not_called()
@@ -143,7 +143,7 @@ class FinalReviewTests(unittest.TestCase):
             reader = opener.return_value.open.return_value.__enter__.return_value
             reader.read.return_value = b"x" * 9
             with self.assertRaisesRegex(ValueError, "response exceeded"):
-                s.fetch_json("https://crt.sh/", 1)
+                s.fetch_json("https://api.subdomain.center/", 1)
             reader.read.assert_called_once_with(9)
 
     def test_secret_safe_network_error(self):
