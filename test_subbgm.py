@@ -118,7 +118,7 @@ class CLISafetyTests(unittest.TestCase):
 
     @patch("subbgm.discover")
     def test_invalid_options(self, discover):
-        for args in (["-d","https://example.com"], ["-d","example.com","-f","unsupported"],
+        for args in (["-d","ftp://example.com"], ["-d","example.com","-f","unsupported"],
                      ["-d","example.com","--search-only"], ["-d","example.com","--timeout","0"]):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 s.main(args)
