@@ -33,14 +33,14 @@ class Tests(unittest.TestCase):
     @patch.dict(s.SOURCES, {"crtsh": lambda *_: ({"a.example.com"}, None),
                             "certspotter": lambda *_: ({"a.example.com", "b.example.com"}, None)})
     def test_aggregate(self):
-        hits, warnings, count = s.discover("example.com", tuple(s.SOURCES), 2, 5)
+        hits, warnings, count = s.discover("example.com", ("crtsh", "certspotter"), 2, 5)
         self.assertEqual(hits["a.example.com"], {"crtsh", "certspotter"})
         self.assertEqual(hits["b.example.com"], {"certspotter"})
         self.assertEqual((warnings, count), ([], 2))
     @patch.dict(s.SOURCES, {"crtsh": lambda *_: (_ for _ in ()).throw(ValueError("bad JSON")),
                             "certspotter": lambda *_: ({"a.example.com"}, None)})
     def test_source_failure(self):
-        hits, warnings, count = s.discover("example.com", tuple(s.SOURCES), 2, 5)
+        hits, warnings, count = s.discover("example.com", ("crtsh", "certspotter"), 2, 5)
         self.assertEqual((set(hits), count), ({"a.example.com"}, 1))
         self.assertIn("bad JSON", warnings[0])
     def test_json(self):
@@ -86,11 +86,12 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(s.main(["-d","example.com","-f","google","--search-only","-silent"]),0)
         self.assertEqual(discover.call_args.args[1], ("google",))
 
+    @patch.dict(s.os.environ, {}, clear=True)
     @patch("subbgm.discover")
     def test_cli_find_combines(self, discover):
-        discover.return_value=({}, [], 4)
+        discover.return_value=({}, [], 5)
         self.assertEqual(s.main(["-d","example.com","-f","google,bing","-silent"]),0)
-        self.assertEqual(discover.call_args.args[1], ("crtsh","certspotter","google","bing"))
+        self.assertEqual(discover.call_args.args[1], ("crtsh", "certspotter", "urlscan", "google", "bing"))
 
 class CLISafetyTests(unittest.TestCase):
     @patch("subbgm.discover")
