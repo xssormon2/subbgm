@@ -106,7 +106,7 @@ python3 -m unittest -v
 python3 subbgm.py --help
 ```
 
-Unit tests use synthetic data, not live requests. GitHub Actions runs the suite on Python 3.10, 3.11 and 3.12. Live provider availability and search API credentials affect real results.
+The suite contains **100 automated tests**, including the original 23 tests plus 77 regression tests. Coverage areas include domain validation and scope, HTTPS transport and redirect restrictions, response limits, credential redaction, provider parsing and pagination, aggregation, CLI options and exit codes, and output file safety. Tests use synthetic responses and dummy credentials, not live requests. GitHub Actions runs the full suite on Python 3.10, 3.11 and 3.12. Passing tests do not guarantee live provider availability, complete discovery, or anonymity; live search requires valid provider credentials.
 
 ## بالعربي
 
